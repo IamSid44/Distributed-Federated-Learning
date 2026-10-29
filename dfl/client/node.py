@@ -80,6 +80,8 @@ class ClientNode:
         # One round at a time: the trainer owns a single model object.
         self.round_lock = asyncio.Lock()
         self.newest_round = -1          # highest round id announced by the leader
+        # round_id -> submission with no definite answer yet (lost reply, NOT_LEADER, failover)
+        self.unacked: dict[int, pb.SubmitUpdateRequest] = {}
         self.abandon_stale = bool(self.dcfg.get("abandon_stale", False))
 
     # ------------------------------------------------------------------ persistence
@@ -100,45 +102,81 @@ class ClientNode:
             f.write(json.dumps(row) + "\n")
 
     # ------------------------------------------------------------------ rpc helpers
-    async def _call(self, fn, req, timeout=None):
+    async def _call(self, method: str, req, timeout=None):
+        """Call `method` on the current leader stub. The stub is looked up on every attempt, so
+        a retry after a failover goes to the new leader, not the closed old channel."""
         timeout = timeout or float(self.dcfg["rpc_timeout_s"])
-        for attempt in range(int(self.dcfg["rpc_retries"]) + 1):
+        retries = int(self.dcfg["rpc_retries"])
+        for attempt in range(retries + 1):
             try:
-                return await fn(req, timeout=timeout)
+                return await getattr(self.stub, method)(req, timeout=timeout)
+            except grpc.aio.UsageError as e:  # channel closed under us during reconnection
+                if attempt == retries:
+                    raise grpc.aio.AioRpcError(grpc.StatusCode.UNAVAILABLE, None, None, str(e)) from e
             except grpc.aio.AioRpcError as e:
-                if e.code() not in RETRYABLE or attempt == int(self.dcfg["rpc_retries"]):
+                if e.code() not in RETRYABLE or attempt == retries:
                     raise
                 await asyncio.sleep(min(2.0, 0.2 * 2**attempt) * (0.5 + random.random()))
 
     # ------------------------------------------------------------------ main loop
+    def _coordinator_addrs(self) -> list[str]:
+        replicas = self.dcfg.get("replicas") or []
+        return [r["client"] for r in replicas] or [self.dcfg["coordinator"]]
+
+    async def _find_leader(self, deadline: float) -> tuple[grpc.aio.Channel, pb.JoinReply]:
+        """Try every coordinator, following NOT_LEADER hints, until one accepts the join."""
+        addrs = self._coordinator_addrs()
+        i = 0
+        hint = ""
+        while True:
+            addr = hint or addrs[i % len(addrs)]
+            hint = ""
+            i += 1
+            ch = grpc.aio.insecure_channel(addr)
+            stub = rpc.CoordinatorStub(ch)
+            try:
+                reply = await stub.Join(pb.JoinRequest(client_id=self.cid, n_samples=len(self.shard)),
+                                        timeout=3)
+                self._see_term(reply.term)
+                if reply.ack.status == pb.ACCEPTED:
+                    return ch, reply
+                hint = reply.ack.leader_hint
+            except grpc.aio.AioRpcError:
+                pass
+            await ch.close()
+            if time.monotonic() > deadline:
+                raise TimeoutError(f"{self.cid}: no coordinator accepted the join")
+            await asyncio.sleep(0.2 if hint else 0.5)
+
     async def run(self) -> None:
-        addr = self.dcfg["coordinator"]
-        async with grpc.aio.insecure_channel(addr) as ch:
-            self.stub = rpc.CoordinatorStub(ch)
-            deadline = time.monotonic() + float(self.dcfg["start_timeout_s"])
-            while True:
-                try:
-                    reply = await self.stub.Join(pb.JoinRequest(client_id=self.cid,
-                                                                n_samples=len(self.shard)), timeout=5)
-                    break
-                except grpc.aio.AioRpcError:
-                    if time.monotonic() > deadline:
-                        raise
-                    await asyncio.sleep(1.0)
+        start_deadline = time.monotonic() + float(self.dcfg["start_timeout_s"])
+        while True:
+            ch, reply = await self._find_leader(max(start_deadline, time.monotonic() + 60))
             if reply.config_hash != self.cfg_hash:
                 raise SystemExit(f"{self.cid}: config mismatch with coordinator; refusing to train")
-            self._see_term(reply.term)
+            self.stub = rpc.CoordinatorStub(ch)
             log.info("%s joined (n=%d, term=%d)", self.cid, len(self.shard), reply.term)
-
+            self._event(kind="joined", term=reply.term)
+            for req in list(self.unacked.values()):  # submissions whose fate we never learned
+                asyncio.create_task(self._submit(req, resubmit=True))
             hb = asyncio.create_task(self._heartbeats())
+            finished = False
             try:
                 stream = self.stub.Subscribe(pb.SubscribeRequest(client_id=self.cid,
                                                                  highest_term_seen=self.highest_term))
                 async for ev in stream:
                     if await self._dispatch(ev):
+                        finished = True
                         break
+            except grpc.aio.AioRpcError as e:
+                log.warning("%s: stream to coordinator lost (%s); finding the leader", self.cid,
+                            e.code().name)
             finally:
                 hb.cancel()
+                await ch.close()
+            if finished:
+                return
+            await asyncio.sleep(0.2)
 
     async def _heartbeats(self) -> None:
         period = float(self.dcfg["heartbeat_s"])
@@ -159,9 +197,19 @@ class ClientNode:
             return False
         if kind == "round_start":
             self.newest_round = max(self.newest_round, msg.fence.round_id)
-            if self.cid in msg.cohort and msg.fence.round_id not in self.busy:
-                self.busy.add(msg.fence.round_id)
+            r = msg.fence.round_id
+            if self.cid in msg.cohort and r not in self.busy:
+                self.busy.add(r)
                 asyncio.create_task(self._do_round(msg))
+            elif r in self.unacked:
+                # A new leader re-announced a round we already trained for: resubmit the same
+                # update under the new fence. The leader answers ACCEPTED or DUPLICATE, never
+                # counts it twice.
+                old = self.unacked[r]
+                req = pb.SubmitUpdateRequest()
+                req.CopyFrom(old)
+                req.fence.CopyFrom(msg.fence)
+                asyncio.create_task(self._submit(req, resubmit=True))
         elif kind == "finished":
             log.info("%s: training finished after %d rounds", self.cid, msg.committed_rounds)
             return True
@@ -209,15 +257,34 @@ class ClientNode:
         req = pb.SubmitUpdateRequest(fence=rs.fence, client_id=self.cid, update_hash=update_hash,
                                      n_samples=n_k, weight=weight, bytes_down=len(model_bytes),
                                      bytes_up=len(data))
-        try:
-            ack = await self._call(self.stub.SubmitUpdate, req)
-            status = pb.Status.Name(ack.ack.status)
-        except grpc.aio.AioRpcError as e:
-            status = f"rpc_error:{e.code().name}"
+        status = await self._submit(req)
         self._event(kind="round", round_id=r, status=status, update_hash=update_hash, n=n_k,
                     loss=loss, train_s=train_s, total_s=time.monotonic() - t0, replicas=replicas,
                     bytes_down=len(model_bytes), bytes_up=len(data))
         log.info("%s round %d: %s (train %.1fs, loss %.4f)", self.cid, r, status, train_s, loss)
+
+    DEFINITE = {"ACCEPTED", "DUPLICATE", "REJECTED_LATE", "REJECTED_CONFLICT", "REJECTED_NOT_IN_COHORT",
+                "REJECTED_BAD_HASH"}
+
+    async def _submit(self, req: pb.SubmitUpdateRequest, resubmit: bool = False) -> str:
+        """Submit, remembering the request until some leader gives a definite answer.
+        NOT_LEADER, a stale-term rejection or a lost call keep it for resubmission once the
+        client has found the new leader."""
+        r = req.fence.round_id
+        self.unacked[r] = req
+        try:
+            ack = await self._call("SubmitUpdate", req)
+            status = pb.Status.Name(ack.ack.status)
+            if ack.fence.term:
+                self._see_term(ack.fence.term)
+        except grpc.aio.AioRpcError as e:
+            status = f"rpc_error:{e.code().name}"
+        if status in self.DEFINITE:
+            self.unacked.pop(r, None)
+        if resubmit:
+            self._event(kind="resubmit", round_id=r, status=status, term=req.fence.term)
+            log.info("%s resubmitted round %d: %s", self.cid, r, status)
+        return status
 
 
 def main(argv: list[str] | None = None) -> None:

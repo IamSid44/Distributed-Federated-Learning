@@ -1,10 +1,20 @@
 """The coordinator: drives rounds and serves clients over gRPC.
 
-    python -m dfl.coordinator.server --config experiments/e1/iid.yaml [key=value ...]
+    single node:  python -m dfl.coordinator.server --config CFG [key=value ...]
+    replicated:   python -m dfl.coordinator.server --config CFG --node-id r0 --run-dir DIR [...]
+                  (with deploy.replicas listing every replica's client and Raft address)
 
 Every round transition is proposed to the replicated log and acted on only
-after it commits (section 6). Clients only ever talk to the leader; tensors
-move through the blob store, the coordinator sees hashes.
+after it commits (section 6). Every replica runs this process; only the Raft
+leader drives rounds and serves clients, the others answer NOT_LEADER with a
+hint. A replica that becomes leader resumes from the log: an open round keeps
+collecting until its logged deadline, an AGGREGATED round is recomputed and
+checked against the logged result hash, then committed.
+
+Failpoints (config `chaos.failpoints`, a list of {round, point}) make the
+leader exit abruptly at an exact point of an exact round, once per run. They
+drive experiment E5. Points, in round order: before_open, after_open,
+collecting, after_deadline, after_aggregated, after_committed.
 """
 
 from __future__ import annotations
@@ -14,6 +24,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import os
 import sys
 import time
 from dataclasses import dataclass, field
@@ -27,7 +38,7 @@ from dfl.common.seeds import rng, set_global_determinism
 from dfl.common.serialize import bytes_to_vector, vector_to_bytes
 from dfl.config import config_hash, load_config
 from dfl.coordinator.log import LocalLog, NotLeader, ReplicatedLog
-from dfl.coordinator.state import Phase
+from dfl.coordinator.state import Phase, RoundState
 from dfl.core.round_policy import DeadlinePolicy, cohort_size
 from dfl.data.datasets import load_dataset
 from dfl.data.split import split_for_run
@@ -41,6 +52,8 @@ from dfl.runs import Run
 
 log = logging.getLogger("dfl.coord")
 GRPC_OPTIONS = [("grpc.max_send_message_length", 64 << 20), ("grpc.max_receive_message_length", 64 << 20)]
+FAILPOINTS = ("before_open", "after_open", "collecting", "after_deadline", "after_aggregated",
+              "after_committed")
 
 
 @dataclass
@@ -66,14 +79,16 @@ class RoundTrack:
 
 
 class Coordinator(rpc.CoordinatorServicer):
-    def __init__(self, cfg: dict, rlog: ReplicatedLog, node_id: str = "coord-1"):
+    def __init__(self, cfg: dict, rlog: ReplicatedLog, run: Run, node_id: str = "coord-1"):
         self.cfg = cfg
         self.dcfg = cfg["deploy"]
         self.rlog = rlog
+        self.run = run
         self.node_id = node_id
         self.cfg_hash = config_hash(cfg)
         self.seed = int(cfg["seed"])
         self.k = int(cfg["round"]["min_participants"])
+        self.target = int(cfg["rounds"])
         self.clients: dict[str, ClientRec] = {}
         self.blobs = BlobPool(self.dcfg["blobs"])
         self.submit_lock = asyncio.Lock()
@@ -82,9 +97,14 @@ class Coordinator(rpc.CoordinatorServicer):
         self.aggregator = build_aggregator(cfg["aggregation"])
         self.selector = SELECTORS[cfg["round"]["selector"]]()
         self.joined = asyncio.Event()
-        self.finished = asyncio.Event()
-        self.audit = None  # opened in drive(), inside the run directory
+        self.audit = (run.dir / "submissions.jsonl").open("a", encoding="utf-8")
+        self.events = (run.dir / "coordinator_events.jsonl").open("a", encoding="utf-8")
         self.submit_counts: dict[str, int] = {}
+        fps = (cfg.get("chaos") or {}).get("failpoints", [])
+        self.failpoints = {(int(f["round"]), f["point"]) for f in fps}
+        self.t_start = time.monotonic()
+        self.cum_bytes = 0
+        self.attempts = 0
 
         set_global_determinism(self.seed)
         self.ds = load_dataset(cfg["dataset"]["name"])
@@ -115,10 +135,36 @@ class Coordinator(rpc.CoordinatorServicer):
                 if self.track:
                     self.track.ctrl_bytes += size
 
+    def _event(self, event: str, **kw) -> None:
+        """Leadership and failpoint events; E5 reads failover timing from these."""
+        self.events.write(json.dumps({"t": time.time(), "node": self.node_id, "term": self.rlog.term,
+                                      "event": event, **kw}) + "\n")
+        self.events.flush()
+
+    def _failpoint(self, point: str, round_id: int) -> None:
+        if (round_id, point) not in self.failpoints:
+            return
+        marker = self.run.dir / f"failpoint_{round_id}_{point}.fired"
+        if marker.exists():  # once per run, whichever replica gets there
+            return
+        marker.write_text(self.node_id)
+        self._event("failpoint", round_id=round_id, point=point)
+        log.warning("failpoint %s at round %d: exiting", point, round_id)
+        os._exit(137)
+
+    def _drop_clients(self) -> None:
+        """On losing leadership, end every client stream so clients go find the new leader."""
+        for rec in self.clients.values():
+            if rec.queue is not None:
+                rec.queue.put_nowait(None)
+        self.clients.clear()
+        self.joined.clear()
+        self.track = None
+
     # ================================================================== RPCs
     async def Join(self, request, context):  # noqa: N802
         if not self.rlog.is_leader:
-            return pb.JoinReply(ack=self._not_leader())
+            return pb.JoinReply(ack=self._not_leader(), term=self.rlog.term)
         rec = self.clients.get(request.client_id)
         if rec is None:
             self.clients[request.client_id] = ClientRec(request.client_id, request.n_samples,
@@ -152,7 +198,8 @@ class Coordinator(rpc.CoordinatorServicer):
         if rec:
             rec.last_seen = time.monotonic()
         open_r = self.sm.open_round()
-        return pb.HeartbeatReply(ack=pb.Ack(status=pb.ACCEPTED if self.rlog.is_leader else pb.NOT_LEADER),
+        ack = pb.Ack(status=pb.ACCEPTED) if self.rlog.is_leader else self._not_leader()
+        return pb.HeartbeatReply(ack=ack,
                                  term=self.rlog.term, open_round_id=open_r.round_id if open_r else 0)
 
     async def SubmitUpdate(self, request, context):  # noqa: N802
@@ -161,15 +208,14 @@ class Coordinator(rpc.CoordinatorServicer):
             self.track.ctrl_bytes += request.ByteSize() + reply.ByteSize()
         status = pb.Status.Name(reply.ack.status)
         self.submit_counts[status] = self.submit_counts.get(status, 0) + 1
-        if self.audit is not None:  # every submission and its outcome; read by checkers C2 and C5
-            open_r = self.sm.open_round()
-            self.audit.write(json.dumps({
-                "t": time.time(), "term": self.rlog.term, "fence_term": request.fence.term,
-                "round_id": request.fence.round_id, "open_round": open_r.round_id if open_r else None,
-                "client_id": request.client_id, "update_hash": request.update_hash,
-                "n_samples": request.n_samples, "weight": request.weight, "status": status,
-                "detail": reply.ack.detail}) + "\n")
-            self.audit.flush()
+        open_r = self.sm.open_round()
+        self.audit.write(json.dumps({  # every submission and its outcome; read by checkers C2, C5
+            "t": time.time(), "node": self.node_id, "term": self.rlog.term, "fence_term": request.fence.term,
+            "round_id": request.fence.round_id, "open_round": open_r.round_id if open_r else None,
+            "client_id": request.client_id, "update_hash": request.update_hash,
+            "n_samples": request.n_samples, "weight": request.weight, "status": status,
+            "detail": reply.ack.detail}) + "\n")
+        self.audit.flush()
         return reply
 
     async def _submit(self, req: pb.SubmitUpdateRequest) -> pb.SubmitAck:
@@ -180,6 +226,8 @@ class Coordinator(rpc.CoordinatorServicer):
         if not self.rlog.is_leader:
             return pb.SubmitAck(ack=self._not_leader())
         if req.fence.term < self.rlog.term:
+            # A client fenced by an older leader's term. If the round is still open it may
+            # resubmit after it has seen RoundStart from this leader.
             return ack(pb.REJECTED_STALE_TERM, f"term {req.fence.term} < {self.rlog.term}")
         if not await asyncio.to_thread(self.blobs.has, req.update_hash):  # outside the lock
             return ack(pb.REJECTED_BAD_HASH, "update blob not in the blob store")
@@ -188,8 +236,7 @@ class Coordinator(rpc.CoordinatorServicer):
             r = self.sm.open_round()
             track = self.track
             # Traffic and late arrivals are attributed to the round window in which they reach
-            # the leader, so a straggler's late upload shows up in the round it actually loads.
-            # The audit log keeps the fenced round id of every submission.
+            # the leader; the audit log keeps the fenced round id of every submission.
             if track:
                 track.bytes_down += req.bytes_down
                 track.bytes_up += req.bytes_up
@@ -214,6 +261,7 @@ class Coordinator(rpc.CoordinatorServicer):
                     n_samples=req.n_samples, weight=req.weight))
             except NotLeader:
                 return pb.SubmitAck(ack=self._not_leader())
+            self._failpoint("collecting", r.round_id)
             if track:
                 track.arrivals[req.client_id] = time.monotonic() - track.opened_at
                 if self.dcfg["early_close"] and len(r.accepted) == len(r.cohort):
@@ -231,12 +279,107 @@ class Coordinator(rpc.CoordinatorServicer):
 
     async def GetStatus(self, request, context):  # noqa: N802
         r = self.sm.open_round()
+        leader = getattr(getattr(self.rlog, "core", None), "leader_id", None) or \
+            (self.node_id if self.rlog.is_leader else "")
         return pb.StatusReply(node_id=self.node_id, role="leader" if self.rlog.is_leader else "follower",
-                              term=self.rlog.term, leader_id=self.node_id, commit_index=self.sm.applied_index,
+                              term=self.rlog.term, leader_id=leader, commit_index=self.sm.applied_index,
                               open_round_id=r.round_id if r else 0, round_phase=r.phase.value if r else "",
                               model_hash=self.sm.model_hash)
 
-    # ================================================================== round driver
+    # ================================================================== leadership
+    async def lead(self) -> None:
+        """Runs on every replica: drive rounds while leader, stand by otherwise, stop when the
+        log says training is complete."""
+        while self.sm.committed_rounds < self.target:
+            if not self.rlog.is_leader:
+                await asyncio.sleep(0.05)
+                continue
+            self._event("became_leader", committed=self.sm.committed_rounds)
+            log.info("%s is leader (term %d), committed %d", self.node_id, self.rlog.term,
+                     self.sm.committed_rounds)
+            try:
+                await self._drive()
+            except NotLeader:
+                self._event("lost_leadership")
+                log.warning("%s lost leadership", self.node_id)
+                self._drop_clients()
+        # Training is complete in the log. Exactly one replica writes the final report: the
+        # leader. If the last leader died right after the final commit, wait for the election.
+        for _ in range(100):
+            if self.rlog.is_leader:
+                await self._finish()
+                return
+            leader = getattr(getattr(self.rlog, "core", None), "leader_id", None)
+            if leader and leader != self.node_id:
+                return
+            await asyncio.sleep(0.05)
+
+    async def _await_clients(self) -> None:
+        fresh = self.sm.applied_index <= 1  # nothing but a no-op: the run is just starting
+        wait = float(self.dcfg["start_timeout_s"]) if fresh else 2 * float(self.dcfg["dead_after_s"])
+        with contextlib.suppress(asyncio.TimeoutError):
+            await asyncio.wait_for(self.joined.wait(), wait)
+        if len(self.clients) < self.k and fresh:
+            raise RuntimeError(f"only {len(self.clients)} clients joined, need K={self.k}")
+
+    def _backfill_rows(self) -> None:
+        """A leader that died between committing a round and logging its row leaves a gap in
+        metrics.jsonl. The log is the truth, so the next leader writes the missing rows from it."""
+        path = self.run.dir / "metrics.jsonl"
+        logged = set()
+        if path.exists():
+            for line in path.read_text(encoding="utf-8").splitlines():
+                if line.strip():
+                    logged.add(json.loads(line)["round_id"])
+        for rid, r in sorted(self.sm.rounds.items()):
+            if rid in logged or not r.closed:
+                continue
+            row = {"round_id": rid, "outcome": "commit" if r.phase == Phase.COMMITTED else "abort",
+                   "cohort": len(r.cohort), "accepted": len(r.accepted), "backfilled_by": self.node_id,
+                   "term": self.rlog.term, "model_blob": r.model_hash, "result_blob": r.result_hash}
+            self.run.log(row)
+            self._event("backfilled_row", round_id=rid)
+
+    async def _drive(self) -> None:
+        self._backfill_rows()
+        await self._await_clients()
+        model, base_hash = await self._current_model()
+        open_r = self.sm.open_round()
+        if open_r is not None:
+            model, base_hash = await self._resume(open_r, model, base_hash)
+        while self.sm.committed_rounds < self.target:
+            self.attempts += 1
+            if self.attempts > 4 * self.target:
+                raise RuntimeError("too many aborted rounds")
+            model, base_hash = await self._one_round(model, base_hash)
+
+    async def _current_model(self):
+        if self.sm.model_hash:
+            return bytes_to_vector(await asyncio.to_thread(self.blobs.get, self.sm.model_hash)), \
+                self.sm.model_hash
+        model = self.trainer.init_model(self.seed).cpu()  # deterministic: any leader gets the same
+        base_hash, _ = await asyncio.to_thread(self.blobs.put, vector_to_bytes(model), "model")
+        return model, base_hash
+
+    async def _resume(self, r: RoundState, model, base_hash):
+        """Take over a round the previous leader left open (section 6, failover table)."""
+        self._event("resume_round", round_id=r.round_id, phase=r.phase.value, accepted=len(r.accepted))
+        log.info("resuming round %d in phase %s with %d accepted", r.round_id, r.phase, len(r.accepted))
+        if r.phase == Phase.COLLECTING:
+            self.track = RoundTrack(r.round_id, time.monotonic())
+            if len(r.accepted) == len(r.cohort):
+                self.track.all_in.set()
+            self._send(r.cohort, self._round_start_event(r))  # tell rejoined clients about it
+            return await self._close_round(r, model, base_hash, T=0.0, allow_extension=False)
+        if r.phase == Phase.AGGREGATED:
+            self.track = RoundTrack(r.round_id, time.monotonic())
+            return await self._aggregate_and_commit(r, dict(r.accepted), model, base_hash,
+                                                    row={"round_id": r.round_id, "resumed": "aggregated"},
+                                                    expect_result=r.result_hash)
+        await self._propose(aborted=pb.Aborted(round_id=r.round_id, reason=f"takeover in {r.phase}"))
+        return model, base_hash
+
+    # ================================================================== rounds
     def _round_start_event(self, r) -> pb.CoordinatorEvent:
         return pb.CoordinatorEvent(round_start=pb.RoundStart(
             fence=self._fence(r.round_id), model_hash=r.base_model_hash, cohort=r.cohort,
@@ -246,55 +389,6 @@ class Coordinator(rpc.CoordinatorServicer):
         timeout = max(0.0, deadline_unix_ms / 1000 - time.time())
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(event.wait(), timeout)
-
-    async def drive(self, run: Run) -> None:
-        dc = self.dcfg
-        self.audit = (run.dir / "submissions.jsonl").open("a", encoding="utf-8")
-        log.info("waiting for %s clients (term %d)", self.cfg["clients"]["n"], self.rlog.term)
-        with contextlib.suppress(asyncio.TimeoutError):
-            await asyncio.wait_for(self.joined.wait(), float(dc["start_timeout_s"]))
-        if len(self.clients) < self.k:
-            raise RuntimeError(f"only {len(self.clients)} clients joined, need K={self.k}")
-
-        # Recovery after a restart: an interrupted round is aborted and reopened under a new id.
-        stale = self.sm.open_round()
-        if stale is not None:
-            await self._propose(aborted=pb.Aborted(round_id=stale.round_id, reason="coordinator restart"))
-
-        if self.sm.model_hash:
-            model = bytes_to_vector(await asyncio.to_thread(self.blobs.get, self.sm.model_hash))
-            base_hash = self.sm.model_hash
-        else:
-            model = self.trainer.init_model(self.seed).cpu()
-            base_hash, _ = await asyncio.to_thread(self.blobs.put, vector_to_bytes(model), "model")
-
-        target = int(self.cfg["rounds"])
-        t_start = time.monotonic()
-        cum_bytes = 0
-        attempts = 0
-        while self.sm.committed_rounds < target:
-            attempts += 1
-            if attempts > 4 * target:
-                raise RuntimeError("too many aborted rounds")
-            row, model, base_hash = await self._one_round(model, base_hash)
-            cum_bytes += row["bytes_down"] + row["bytes_up"]
-            row["cum_bytes"] = cum_bytes
-            row["wall_clock_s"] = time.monotonic() - t_start
-            run.log(row)
-            log.info("round %d %s accepted=%d/%d late=%d acc=%s", row["round_id"], row["outcome"],
-                     row["accepted"], row["cohort"], row["late"], row.get("test_acc", "-"))
-
-        done = pb.CoordinatorEvent(finished=pb.TrainingFinished(
-            fence=self._fence(self.sm.next_round_id), model_hash=self.sm.model_hash,
-            committed_rounds=self.sm.committed_rounds))
-        self._send(list(self.clients), done)
-        final = self.trainer.evaluate(model, self.ds.x_test, self.ds.y_test)
-        run.finish(final_test_acc=final["accuracy"], final_test_loss=final["loss"],
-                   final_model_sha256=tensor_hash(model), final_model_blob=self.sm.model_hash,
-                   committed=self.sm.committed_rounds, attempts=attempts, term=self.rlog.term,
-                   rejected_log_entries=len(self.sm.rejected), submissions=self.submit_counts)
-        self.audit.close()
-        self.finished.set()
 
     async def _one_round(self, model, base_hash):
         cfg = self.cfg
@@ -307,103 +401,166 @@ class Coordinator(rpc.CoordinatorServicer):
         cohort = self.selector.select(infos, size, rng(self.seed, "select", r_id))
 
         T = self.policy.deadline()
-        opened_wall = time.time()
-        self.track = track = RoundTrack(r_id, time.monotonic())
+        self._failpoint("before_open", r_id)
+        self.track = RoundTrack(r_id, time.monotonic())
         await self._propose(open=pb.OpenRound(
             round_id=r_id, base_model_hash=base_hash, cohort=cohort,
-            deadline_unix_ms=int((opened_wall + T) * 1000), config_hash=self.cfg_hash, secagg=False))
+            deadline_unix_ms=int((time.time() + T) * 1000), config_hash=self.cfg_hash, secagg=False))
         r = self.sm.rounds[r_id]
+        self._failpoint("after_open", r_id)
         self._send(cohort, self._round_start_event(r))
+        return await self._close_round(r, model, base_hash, T=T, allow_extension=True)
 
+    async def _close_round(self, r: RoundState, model, base_hash, T: float, allow_extension: bool):
+        track = self.track
         await self._wait_until(r.deadline_unix_ms, track.all_in)
         extended = False
-        if len(r.accepted) < self.k:
+        if allow_extension and len(r.accepted) < self.k:
             extended = True
-            ext = float(cfg["round"]["deadline"]["extension_frac"])
-            new_deadline = int((opened_wall + T * (1 + ext)) * 1000)
-            await self._propose(extend=pb.DeadlineExtended(round_id=r_id, deadline_unix_ms=new_deadline))
+            ext = float(self.cfg["round"]["deadline"]["extension_frac"])
+            await self._propose(extend=pb.DeadlineExtended(
+                round_id=r.round_id, deadline_unix_ms=r.deadline_unix_ms + int(T * ext * 1000)))
             await self._wait_until(r.deadline_unix_ms, track.all_in)
 
         async with self.submit_lock:  # nothing is accepted after this point
             accepted = dict(r.accepted)
-            closing_phase_ok = r.phase == Phase.COLLECTING
-        round_time = time.monotonic() - track.opened_at
+            phase_ok = r.phase == Phase.COLLECTING
+        self._failpoint("after_deadline", r.round_id)
         self.policy.observe(list(track.arrivals.values()))
-
-        row = {"round_id": r_id, "cohort": len(cohort), "accepted": len(accepted),
+        row = {"round_id": r.round_id, "cohort": len(r.cohort), "accepted": len(accepted),
                "late": len(track.late),  # REJECTED_LATE received during this round's window
-               "missing": len(cohort) - len(accepted),  # cohort members with nothing accepted
-               "deadline_s": T, "extended": extended, "round_time_s": round_time}
+               "missing": len(r.cohort) - len(accepted),
+               "deadline_s": T, "extended": extended, "round_time_s": time.monotonic() - track.opened_at,
+               "leader": self.node_id, "term": self.rlog.term}
 
-        if len(accepted) < self.k or not closing_phase_ok:
-            await self._propose(aborted=pb.Aborted(round_id=r_id, reason=f"{len(accepted)} < K={self.k}"))
-            self._send(cohort, pb.CoordinatorEvent(round_aborted=pb.RoundAborted(
-                fence=self._fence(r_id), reason="fewer than K accepted")))
-            row.update(outcome="abort", bytes_down=track.bytes_down, bytes_up=track.bytes_up,
-                       ctrl_bytes=track.ctrl_bytes)
-            return row, model, base_hash
+        if len(accepted) < self.k or not phase_ok:
+            reason = f"{len(accepted)} < K={self.k}"
+            await self._propose(aborted=pb.Aborted(round_id=r.round_id, reason=reason))
+            self._send(r.cohort, pb.CoordinatorEvent(round_aborted=pb.RoundAborted(
+                fence=self._fence(r.round_id), reason="fewer than K accepted")))
+            row.update(outcome="abort")
+            self._log_row(row, track)
+            return model, base_hash
+        return await self._aggregate_and_commit(r, accepted, model, base_hash, row)
 
-        # Aggregate deterministically from the logged accepted set, in sorted client order.
+    async def _aggregate_and_commit(self, r: RoundState, accepted, model, base_hash, row,
+                                    expect_result: str | None = None):
+        """Deterministic: sorted logged inputs, fixed-point sum. A leader that takes over an
+        AGGREGATED round recomputes and must reproduce the logged result hash exactly."""
         inputs = []
         for cid in sorted(accepted):
             a = accepted[cid]
             vec = bytes_to_vector(await asyncio.to_thread(self.blobs.get, a.update_hash))
             inputs.append(WeightedInput(cid, vec, a.weight))
-        ctx = RoundContext(r_id, self.seed, model, cfg, min_participants=self.k)
+        ctx = RoundContext(r.round_id, self.seed, model, self.cfg, min_participants=self.k)
         agg = self.aggregator.aggregate(inputs, ctx)
-        new_model = model + float(cfg["aggregation"]["server_lr"]) * agg
+        new_model = model + float(self.cfg["aggregation"]["server_lr"]) * agg
         result_hash, _ = await asyncio.to_thread(self.blobs.put, vector_to_bytes(agg), "aggregate")
         model_hash, _ = await asyncio.to_thread(self.blobs.put, vector_to_bytes(new_model), "model")
-        await self._propose(aggregated=pb.Aggregated(round_id=r_id, result_hash=result_hash,
-                                                     accepted_set_hash=r.accepted_set_digest()))
-        await self._propose(committed=pb.Committed(round_id=r_id, model_hash=model_hash,
+        if expect_result is not None:
+            same = result_hash == expect_result
+            self._event("recomputed_aggregate", round_id=r.round_id, matches_logged=same)
+            if not same:
+                raise RuntimeError(f"round {r.round_id}: recomputed aggregate differs from the logged one")
+        else:
+            await self._propose(aggregated=pb.Aggregated(round_id=r.round_id, result_hash=result_hash,
+                                                         accepted_set_hash=r.accepted_set_digest()))
+            self._failpoint("after_aggregated", r.round_id)
+        await self._propose(committed=pb.Committed(round_id=r.round_id, model_hash=model_hash,
                                                    accepted_count=len(accepted)))
-        self._send(cohort, pb.CoordinatorEvent(round_committed=pb.RoundCommitted(
-            fence=self._fence(r_id), model_hash=model_hash, accepted_count=len(accepted),
-            bytes_in=track.bytes_up, bytes_out=track.bytes_down)))
+        self._failpoint("after_committed", r.round_id)
+        track = self.track
+        self._send(r.cohort, pb.CoordinatorEvent(round_committed=pb.RoundCommitted(
+            fence=self._fence(r.round_id), model_hash=model_hash, accepted_count=len(accepted),
+            bytes_in=track.bytes_up if track else 0, bytes_out=track.bytes_down if track else 0)))
 
-        row.update(outcome="commit", committed_round=self.sm.committed_rounds,
-                   bytes_down=track.bytes_down, bytes_up=track.bytes_up, ctrl_bytes=track.ctrl_bytes,
+        row.update(outcome="commit", committed_round=self.sm.committed_rounds, accepted=len(accepted),
                    model_sha256=tensor_hash(new_model), model_blob=model_hash, result_blob=result_hash)
-        every = int(cfg["eval"]["every"])
-        if self.sm.committed_rounds % every == 0 or self.sm.committed_rounds == int(cfg["rounds"]):
+        every = int(self.cfg["eval"]["every"])
+        if self.sm.committed_rounds % every == 0 or self.sm.committed_rounds == self.target:
             m = await asyncio.to_thread(self.trainer.evaluate, new_model, self.ds.x_test, self.ds.y_test)
             row.update(test_loss=m["loss"], test_acc=m["accuracy"])
-        return row, new_model, model_hash
+        self._log_row(row, track)
+        return new_model, model_hash
+
+    def _log_row(self, row: dict, track: RoundTrack | None) -> None:
+        row.update(bytes_down=track.bytes_down if track else 0, bytes_up=track.bytes_up if track else 0,
+                   ctrl_bytes=track.ctrl_bytes if track else 0)
+        self.cum_bytes += row["bytes_down"] + row["bytes_up"]
+        row.update(cum_bytes=self.cum_bytes, wall_clock_s=time.monotonic() - self.t_start)
+        self.run.log(row)
+        log.info("round %d %s accepted=%d/%d late=%d acc=%s", row["round_id"], row["outcome"],
+                 row["accepted"], row.get("cohort", 0), row.get("late", 0), row.get("test_acc", "-"))
+
+    async def _finish(self) -> None:
+        done = pb.CoordinatorEvent(finished=pb.TrainingFinished(
+            fence=self._fence(self.sm.next_round_id), model_hash=self.sm.model_hash,
+            committed_rounds=self.sm.committed_rounds))
+        self._send(list(self.clients), done)
+        model = bytes_to_vector(await asyncio.to_thread(self.blobs.get, self.sm.model_hash))
+        final = self.trainer.evaluate(model, self.ds.x_test, self.ds.y_test)
+        self.run.meta.update(mode="deployment", split_sha256=self.split_digest,
+                             n_params=int(model.numel()))
+        self.run.finish(final_test_acc=final["accuracy"], final_test_loss=final["loss"],
+                        final_model_sha256=tensor_hash(model), final_model_blob=self.sm.model_hash,
+                        committed=self.sm.committed_rounds, rounds_opened=self.sm.next_round_id,
+                        term=self.rlog.term, finishing_leader=self.node_id,
+                        rejected_log_entries=len(self.sm.rejected), submissions=self.submit_counts)
+        self._event("finished", committed=self.sm.committed_rounds)
 
 
-async def serve(cfg: dict, port: int, state_dir: Path) -> str:
-    rlog = LocalLog(state_dir / "coordinator")
-    coord = Coordinator(cfg, rlog)
+async def serve(cfg: dict, node_id: str | None, run_dir: Path | None) -> None:
+    dc = cfg["deploy"]
+    replicas = dc.get("replicas") or []
+    state_root = Path(dc["state_dir"])
+    run = Run(cfg, run_dir=run_dir)
+    if replicas:
+        from dfl.raft.core import RaftConfig
+        from dfl.raft.node import RaftLog
+
+        me = next(r for r in replicas if r["id"] == node_id)
+        rc = dc["raft"]
+        rlog: ReplicatedLog = RaftLog(
+            node_id, {r["id"]: r["raft"] for r in replicas}, {r["id"]: r["client"] for r in replicas},
+            state_root / node_id / "raft",
+            RaftConfig(election_timeout_ms=tuple(rc["election_timeout_ms"]),
+                       heartbeat_ms=int(rc["heartbeat_ms"])),
+            rpc_timeout_s=float(rc["rpc_timeout_s"]))
+        await rlog.start(int(me["raft"].rsplit(":", 1)[1]))
+        port = int(me["client"].rsplit(":", 1)[1])
+    else:
+        node_id = node_id or "coord-1"
+        rlog = LocalLog(state_root / "coordinator")
+        port = int(dc["coordinator"].rsplit(":", 1)[1])
+
+    coord = Coordinator(cfg, rlog, run, node_id)
     server = grpc.aio.server(options=GRPC_OPTIONS)
     rpc.add_CoordinatorServicer_to_server(coord, server)
     server.add_insecure_port(f"0.0.0.0:{port}")
     await server.start()
-    run = Run(cfg)
-    run.meta.update(mode="deployment", n_params=int(coord.trainer.init_model(0).numel()),
-                    split_sha256=coord.split_digest, node_id=coord.node_id)
-    log.info("coordinator on :%d term=%d run=%s", port, rlog.term, run.run_id)
+    log.info("coordinator %s on :%d term=%d run=%s", node_id, port, rlog.term, run.run_id)
     try:
-        await coord.drive(run)
-        await asyncio.sleep(1.0)  # let the Finished events drain
+        await coord.lead()
+        await asyncio.sleep(1.5)  # let Finished events drain and followers catch up
     finally:
-        await server.stop(grace=2.0)
-    print(f"run {run.run_id}: final acc {run.meta.get('final_test_acc', float('nan')):.4f}  -> {run.dir}",
-          flush=True)
-    return run.run_id
+        await server.stop(grace=1.0)
+        if hasattr(rlog, "stop"):
+            await rlog.stop()
+    if coord.rlog.is_leader or not replicas:
+        print(f"run {run.run_id}: final acc {run.meta.get('final_test_acc', float('nan')):.4f}  -> {run.dir}",
+              flush=True)
 
 
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config")
-    ap.add_argument("--state-dir", default=None)
+    ap.add_argument("--node-id", default=None)
+    ap.add_argument("--run-dir", default=None)
     ap.add_argument("overrides", nargs="*")
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     cfg = load_config(a.config, a.overrides)  # must hash identically on every process
-    port = int(cfg["deploy"]["coordinator"].rsplit(":", 1)[1])
-    state_dir = Path(a.state_dir or cfg["deploy"]["state_dir"])
-    asyncio.run(serve(cfg, port, state_dir))
+    asyncio.run(serve(cfg, a.node_id, Path(a.run_dir) if a.run_dir else None))
 
 
 if __name__ == "__main__":

@@ -32,13 +32,20 @@ def git_sha() -> str:
 
 
 class Run:
-    def __init__(self, cfg: dict[str, Any], root: Path = RUNS_ROOT):
+    def __init__(self, cfg: dict[str, Any], root: Path = RUNS_ROOT, run_dir: Path | None = None):
+        """New run under `root`, or attach to `run_dir` (several coordinator replicas share one
+        run: whichever is leader appends the rows for the rounds it finishes)."""
         self.cfg = cfg
         self.cfg_hash = config_hash(cfg)
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        self.run_id = f"{stamp}_{cfg['name']}_{self.cfg_hash[:8]}"
-        self.dir = root / self.run_id
-        self.dir.mkdir(parents=True, exist_ok=False)
+        if run_dir is None:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            self.run_id = f"{stamp}_{cfg['name']}_{self.cfg_hash[:8]}"
+            self.dir = root / self.run_id
+            self.dir.mkdir(parents=True, exist_ok=False)
+        else:
+            self.dir = Path(run_dir)
+            self.run_id = self.dir.name
+            self.dir.mkdir(parents=True, exist_ok=True)
         (self.dir / "config.yaml").write_text(yaml.safe_dump(cfg, sort_keys=True))
         self.meta: dict[str, Any] = {
             "run_id": self.run_id,
@@ -62,10 +69,13 @@ class Run:
         self.meta["finished"] = time.time()
         self.write_json("meta.json", self.meta)
         self._metrics.close()
-        if self._rows:
+        # Read back the whole file: with replicated coordinators, rows come from several leaders.
+        lines = (self.dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
+        rows = [json.loads(x) for x in lines if x.strip()]
+        if rows:
             try:
                 import pandas as pd
 
-                pd.DataFrame(self._rows).to_parquet(self.dir / "metrics.parquet")
+                pd.DataFrame(rows).to_parquet(self.dir / "metrics.parquet")
             except ImportError:
                 pass

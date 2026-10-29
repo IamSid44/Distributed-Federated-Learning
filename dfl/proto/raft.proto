@@ -46,6 +46,9 @@ message AppendEntriesReply {
   // Fast backtracking hint (section 5.3): first index of the conflicting term, or log length.
   uint64 conflict_index = 3;
   uint64 conflict_term = 4;
+  // On success: the last index this request made match the leader's log. Carried in the
+  // reply so the leader stays correct when replies are reordered or duplicated.
+  uint64 match_index = 5;
 }
 
 message InstallSnapshotRequest {
