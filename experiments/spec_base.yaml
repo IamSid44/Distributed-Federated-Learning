@@ -1,0 +1,15 @@
+# Shared settings for the Topic 26 spec experiments (E1 to E4).
+# Swap dataset.name / train.model for the course-supplied pair once we have it.
+dataset: {name: mnist}
+clients: {n: 5}
+rounds: 50
+train:
+  model: mnist_cnn
+  local_epochs: 2
+  batch_size: 32
+  lr: 0.05
+round:
+  min_participants: 3
+aggregation:
+  aggregator: fedavg
+  weighting: samples

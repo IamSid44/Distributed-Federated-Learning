@@ -1,0 +1,54 @@
+"""CLI: run one federated experiment in emulation.
+
+    python -m dfl.emulation.run --config experiments/e1/iid.yaml [key=value ...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+
+from dfl.config import load_config
+from dfl.emulation.sync import Federation
+from dfl.runs import Run
+
+
+def _fmt(row: dict) -> str:
+    acc = f" acc={row['test_acc']:.4f}" if "test_acc" in row else ""
+    tag = f"r{row['round_id']:>4}"
+    if row["outcome"] == "abort":
+        return f"{tag} ABORT accepted={row['accepted']} late={row['late']} dropped={row['dropped']}"
+    return (f"{tag} commit#{row['committed_round']:<4} acc_n={row['accepted']}/{row['cohort']} "
+            f"late={row['late']} loss={row['train_loss']:.4f}{acc} t={row['sim_clock_s']:.1f}s")
+
+
+def main(argv: list[str] | None = None) -> str:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--config", required=False)
+    ap.add_argument("--quiet", action="store_true")
+    ap.add_argument("overrides", nargs="*")
+    a = ap.parse_args(argv)
+    cfg = load_config(a.config, a.overrides)
+    run = Run(cfg)
+    fed = Federation(cfg)
+    run.write_json("split.json", fed.split_manifest())
+    run.meta.update({"n_params": fed.n_params, "split_sha256": fed.split.digest(), "device": str(fed.device)})
+
+    def log(row: dict) -> None:
+        run.log(row)
+        if not a.quiet:
+            print(_fmt(row), flush=True)
+
+    fed.run(log)
+    final = fed.trainer.evaluate(fed.global_model, fed.ds.x_test, fed.ds.y_test)
+    from dfl.common.hashing import tensor_hash
+
+    run.finish(final_test_acc=final["accuracy"], final_test_loss=final["loss"],
+               final_model_sha256=tensor_hash(fed.global_model), committed=fed.committed,
+               attempts=fed.round_id)
+    print(f"run {run.run_id}: final acc {final['accuracy']:.4f}  -> {run.dir}")
+    return run.run_id
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

@@ -1,0 +1,322 @@
+// Client <-> coordinator and client <-> blob store. Frozen at v0.1-interfaces.
+//
+// Only small control messages and SHA-256 hashes cross the coordinator; every
+// tensor (models, updates, adapters) goes through the BlobStore by hash.
+// Every coordinator-originated message carries a Fence; clients ignore any
+// message whose term is below the highest term they have seen.
+
+syntax = "proto3";
+
+package dfl;
+
+// ---------------------------------------------------------------- common
+
+message Fence {
+  uint64 term = 1;
+  uint64 round_id = 2;
+}
+
+enum Status {
+  STATUS_UNSPECIFIED = 0;
+  ACCEPTED = 1;
+  DUPLICATE = 2;               // same (round_id, client_id, update_hash) seen before; nothing changes
+  REJECTED_LATE = 3;           // round_id is not the open round, or the deadline has passed
+  REJECTED_STALE_TERM = 4;     // fence term lower than the leader's
+  REJECTED_NOT_IN_COHORT = 5;
+  REJECTED_BAD_HASH = 6;       // blob missing or its content does not match the hash
+  REJECTED_CONFLICT = 7;       // a different update_hash for the same (round_id, client_id)
+  REJECTED_REVEAL = 8;         // client refuses: would reveal the other share type for a peer
+  NOT_LEADER = 9;              // see leader_hint
+}
+
+message Ack {
+  Status status = 1;
+  string leader_hint = 2;      // host:port of the believed leader when status = NOT_LEADER
+  string detail = 3;
+}
+
+// ---------------------------------------------------------------- coordinator
+
+service Coordinator {
+  rpc Join(JoinRequest) returns (JoinReply);
+  // Server-streamed events: RoundStart, key rosters, share bundles, unmask requests, commits.
+  rpc Subscribe(SubscribeRequest) returns (stream CoordinatorEvent);
+  rpc Heartbeat(HeartbeatRequest) returns (HeartbeatReply);
+
+  // SecAgg rounds 0, 1 and 3 (Bonawitz et al. 2017). Round 2 is SubmitUpdate.
+  rpc AdvertiseKeys(AdvertiseKeysRequest) returns (Ack);
+  rpc ShareKeys(ShareKeysRequest) returns (Ack);
+  rpc SubmitUpdate(SubmitUpdateRequest) returns (SubmitAck);
+  rpc Unmask(UnmaskResponse) returns (Ack);
+
+  rpc GetStatus(StatusRequest) returns (StatusReply);
+}
+
+message JoinRequest {
+  string client_id = 1;
+  uint64 n_samples = 2;
+  string address = 3;          // informational
+}
+
+message JoinReply {
+  Ack ack = 1;
+  uint64 term = 2;
+  string config_hash = 3;
+}
+
+message SubscribeRequest {
+  string client_id = 1;
+  uint64 highest_term_seen = 2;
+}
+
+message HeartbeatRequest {
+  string client_id = 1;
+  uint64 highest_term_seen = 2;
+  double last_round_seconds = 3;  // feeds the adaptive deadline
+}
+
+message HeartbeatReply {
+  Ack ack = 1;
+  uint64 term = 2;
+  uint64 open_round_id = 3;
+}
+
+message SecAggParams {
+  uint32 threshold = 1;        // Shamir t
+  uint32 group_id = 2;
+  repeated string group_members = 3;  // sorted client ids of this client's group
+  uint32 scale_bits = 4;       // fixed-point scale s
+  uint32 modulus_bits = 5;     // masks live in Z_{2^modulus_bits}
+}
+
+message RoundStart {
+  Fence fence = 1;
+  string model_hash = 2;       // fetch from BlobStore, verify before training
+  repeated string cohort = 3;
+  int64 deadline_unix_ms = 4;
+  string config_hash = 5;
+  bool secagg = 6;
+  SecAggParams secagg_params = 7;
+}
+
+message AdvertiseKeysRequest {
+  Fence fence = 1;
+  string client_id = 2;
+  bytes c_pk = 3;              // X25519 public key for share encryption
+  bytes s_pk = 4;              // X25519 public key for mask agreement
+  bytes signature = 5;         // reserved
+}
+
+message PublicKeys {
+  string client_id = 1;
+  bytes c_pk = 2;
+  bytes s_pk = 3;
+}
+
+message KeyRoster {            // SecAgg round 1 broadcast: the committed set U1 and their keys
+  Fence fence = 1;
+  uint32 group_id = 2;
+  repeated PublicKeys keys = 3;
+}
+
+message EncryptedShare {
+  string from_client = 1;
+  string to_client = 2;
+  bytes ciphertext = 3;        // AEAD over (from, to, share of s_sk, share of b)
+}
+
+message ShareKeysRequest {
+  Fence fence = 1;
+  string client_id = 2;
+  repeated EncryptedShare shares = 3;
+}
+
+message ShareBundle {          // shares addressed to one client, relayed by the leader
+  Fence fence = 1;
+  repeated EncryptedShare shares = 2;
+}
+
+message SubmitUpdateRequest {
+  Fence fence = 1;
+  string client_id = 2;
+  string update_hash = 3;      // blob already stored under this hash
+  uint64 n_samples = 4;
+  double weight = 5;           // aggregation weight actually applied by the client pipeline
+  bool masked = 6;
+  bytes signature = 7;         // reserved
+}
+
+message SubmitAck {
+  Ack ack = 1;
+  Fence fence = 2;
+}
+
+message UnmaskRequest {
+  Fence fence = 1;
+  string survivor_set_hash = 2;   // hash of the committed U2
+  string dropout_set_hash = 3;    // hash of the committed U1 \ U2
+  repeated string survivors = 4;  // reveal shares of b_j for these
+  repeated string dropouts = 5;   // reveal shares of s_sk_j for these
+}
+
+message RevealedShare {
+  string owner = 1;            // whose secret this is a share of
+  bytes share = 2;
+}
+
+message UnmaskResponse {
+  Fence fence = 1;
+  string client_id = 2;
+  repeated RevealedShare self_mask_shares = 3;  // for survivors
+  repeated RevealedShare key_shares = 4;        // for dropouts
+}
+
+message RoundCommitted {
+  Fence fence = 1;
+  string model_hash = 2;
+  uint32 accepted_count = 3;
+  uint64 bytes_in = 4;
+  uint64 bytes_out = 5;
+}
+
+message RoundAborted {
+  Fence fence = 1;
+  string reason = 2;
+}
+
+message CoordinatorEvent {
+  oneof event {
+    RoundStart round_start = 1;
+    KeyRoster key_roster = 2;
+    ShareBundle share_bundle = 3;
+    UnmaskRequest unmask_request = 4;
+    RoundCommitted round_committed = 5;
+    RoundAborted round_aborted = 6;
+  }
+}
+
+message StatusRequest {}
+
+message StatusReply {
+  string node_id = 1;
+  string role = 2;             // leader | follower | candidate
+  uint64 term = 3;
+  string leader_id = 4;
+  uint64 commit_index = 5;
+  uint64 open_round_id = 6;
+  string round_phase = 7;
+  string model_hash = 8;
+}
+
+// ---------------------------------------------------------------- replicated round log
+// Each committed Raft entry carries one RoundCommand. The round state machine
+// (coordinator/) applies them in log order; nobody acts on a transition before
+// its entry commits.
+
+message OpenRound {
+  uint64 round_id = 1;
+  string base_model_hash = 2;
+  repeated string cohort = 3;
+  int64 deadline_unix_ms = 4;
+  string config_hash = 5;
+  bool secagg = 6;
+  repeated Group groups = 7;
+}
+
+message Group {
+  uint32 group_id = 1;
+  repeated string members = 2;
+  uint32 threshold = 3;
+}
+
+message KeysCommitted {        // U1 per group
+  uint64 round_id = 1;
+  uint32 group_id = 2;
+  repeated string key_holders = 3;
+}
+
+message DeadlineExtended {
+  uint64 round_id = 1;
+  int64 deadline_unix_ms = 2;
+}
+
+message UpdateAccepted {
+  uint64 round_id = 1;
+  string client_id = 2;
+  string update_hash = 3;
+  uint64 n_samples = 4;
+  double weight = 5;
+}
+
+message SurvivorsCommitted {   // U2 and U1 \ U2 per group; unmasking may start only after this commits
+  uint64 round_id = 1;
+  uint32 group_id = 2;
+  repeated string survivors = 3;
+  repeated string dropouts = 4;
+}
+
+message Aggregated {
+  uint64 round_id = 1;
+  string result_hash = 2;      // aggregate delta blob
+  string accepted_set_hash = 3;
+}
+
+message Committed {
+  uint64 round_id = 1;
+  string model_hash = 2;
+  uint32 accepted_count = 3;
+}
+
+message Aborted {
+  uint64 round_id = 1;
+  string reason = 2;
+}
+
+message RoundCommand {
+  oneof cmd {
+    OpenRound open = 1;
+    KeysCommitted keys = 2;
+    DeadlineExtended extend = 3;
+    UpdateAccepted accept = 4;
+    SurvivorsCommitted survivors = 5;
+    Aggregated aggregated = 6;
+    Committed committed = 7;
+    Aborted aborted = 8;
+  }
+}
+
+// ---------------------------------------------------------------- blob store
+
+service BlobStore {
+  // Stream 1 MB chunks; the last chunk carries the expected SHA-256. Idempotent.
+  rpc PutBlob(stream BlobChunk) returns (PutBlobReply);
+  rpc GetBlob(GetBlobRequest) returns (stream BlobChunk);
+  rpc HasBlob(HasBlobRequest) returns (HasBlobReply);
+}
+
+message BlobChunk {
+  bytes data = 1;
+  uint64 offset = 2;
+  string sha256 = 3;           // set on the final chunk of a put, and on every chunk of a get
+  bool last = 4;
+  string kind = 5;             // model | update | aggregate | adapter (informational)
+}
+
+message PutBlobReply {
+  Ack ack = 1;
+  string sha256 = 2;
+  uint64 size = 3;
+  uint32 replicas = 4;         // how many blob nodes hold it after this put
+}
+
+message GetBlobRequest {
+  string sha256 = 1;
+}
+
+message HasBlobRequest {
+  repeated string sha256 = 1;
+}
+
+message HasBlobReply {
+  repeated bool present = 1;
+}

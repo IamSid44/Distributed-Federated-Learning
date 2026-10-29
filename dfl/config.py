@@ -1,0 +1,135 @@
+"""Run configuration: YAML file + dotted CLI overrides, merged over DEFAULTS, validated, hashed.
+
+The fully resolved config is what gets hashed and logged, so a run is identified
+by everything that influenced it, defaults included.
+"""
+
+from __future__ import annotations
+
+import copy
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from dfl.common.hashing import json_hash
+
+DEFAULTS: dict[str, Any] = {
+    "name": "run",
+    "seed": 0,
+    "device": "cuda",
+    "rounds": 50,
+    "dataset": {"name": "mnist"},
+    "clients": {"n": 5},
+    "split": {"kind": "iid"},
+    "train": {
+        "model": "mnist_cnn",
+        "local_epochs": 2,
+        "batch_size": 32,
+        "lr": 0.05,
+        "momentum": 0.0,
+        "weight_decay": 0.0,
+        "prox_mu": 0.0,
+        "max_local_steps": None,
+        "eval_batch_size": 2048,
+    },
+    "round": {
+        "selector": "random",
+        "cohort_size": None,       # None: every alive client (spec runs, N = 5)
+        "over_selection": 1.0,     # cohort = ceil(over_selection * K) when cohort_size is None and > 1
+        "min_participants": 3,     # K
+        "deadline": {
+            "policy": "fixed",     # fixed | adaptive
+            "fixed_s": 30.0,
+            "min_s": 30.0,         # adaptive: max(min_s, mult * median of last `window` rounds), capped
+            "mult": 3.0,
+            "window": 5,
+            "cap_s": 120.0,
+            "extension_frac": 0.5, # one extension of T * frac when fewer than K by T
+        },
+    },
+    "aggregation": {
+        "aggregator": "fedavg",
+        "weighting": "samples",    # samples | uniform
+        "server_lr": 1.0,
+        "fixed_point_bits": 24,
+    },
+    # Emulation-only fault and timing model. Deployment mode injects real faults via chaos/.
+    "sim": {
+        "samples_per_s": 4000.0,   # nominal client training throughput
+        "latency_s": 0.05,
+        "bandwidth_Bps": 12.5e6,   # 100 Mbit/s
+        "slowdown": {},            # {client_index: factor}, e.g. {4: 5.0}
+        "dropout_prob": 0.0,       # per client per round
+        "crash": {},               # {client_index: round from which it is dead}
+    },
+    "comm": {"bytes_per_param": 4},
+    "eval": {"every": 1},
+}
+
+
+def deep_merge(base: dict[str, Any], over: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def parse_override(s: str) -> dict[str, Any]:
+    """'train.lr=0.1' -> {'train': {'lr': 0.1}}; the value is parsed as YAML."""
+    key, _, raw = s.partition("=")
+    if not _:
+        raise ValueError(f"override must look like a.b=value, got {s!r}")
+    value = yaml.safe_load(raw)
+    node: dict[str, Any] = {}
+    cur = node
+    parts = key.split(".")
+    for p in parts[:-1]:
+        cur[p] = {}
+        cur = cur[p]
+    cur[parts[-1]] = value
+    return node
+
+
+def _read_yaml(path: Path, seen: tuple[Path, ...] = ()) -> dict[str, Any]:
+    """Read a YAML config, resolving an optional `base:` key (path relative to this file)."""
+    path = path.resolve()
+    if path in seen:
+        raise ValueError(f"config base cycle through {path}")
+    data = yaml.safe_load(path.read_text()) or {}
+    base = data.pop("base", None)
+    if base is None:
+        return data
+    return deep_merge(_read_yaml(path.parent / base, (*seen, path)), data)
+
+
+def load_config(path: str | Path | None = None, overrides: list[str] | None = None) -> dict[str, Any]:
+    cfg = copy.deepcopy(DEFAULTS)
+    if path is not None:
+        cfg = deep_merge(cfg, _read_yaml(Path(path)))
+    for o in overrides or []:
+        cfg = deep_merge(cfg, parse_override(o))
+    validate(cfg)
+    return cfg
+
+
+def validate(cfg: dict[str, Any]) -> None:
+    n = int(cfg["clients"]["n"])
+    k = int(cfg["round"]["min_participants"])
+    if n < 1:
+        raise ValueError("clients.n must be >= 1")
+    if not 1 <= k <= n:
+        raise ValueError(f"round.min_participants K={k} must be in [1, N={n}]")
+    if cfg["aggregation"]["weighting"] not in ("samples", "uniform"):
+        raise ValueError("aggregation.weighting must be samples or uniform")
+    if cfg["round"]["deadline"]["policy"] not in ("fixed", "adaptive"):
+        raise ValueError("round.deadline.policy must be fixed or adaptive")
+    if int(cfg["train"]["local_epochs"]) < 1:
+        raise ValueError("train.local_epochs must be >= 1")
+
+
+def config_hash(cfg: dict[str, Any]) -> str:
+    return json_hash(cfg)

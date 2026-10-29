@@ -1,0 +1,3 @@
+base: ../spec_base.yaml
+name: e1_2class
+split: {kind: pathological, classes_per_client: 2}

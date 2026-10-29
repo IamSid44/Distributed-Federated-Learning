@@ -1,0 +1,3 @@
+base: ../spec_base.yaml
+name: e1_dir0.1
+split: {kind: dirichlet, alpha: 0.1}
