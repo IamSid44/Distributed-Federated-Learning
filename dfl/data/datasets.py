@@ -7,12 +7,14 @@ means adding one loader to LOADERS. Everything else reads `dataset.name` from co
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
 import torch
 
-DATA_ROOT = Path(__file__).resolve().parents[2] / "datasets"
+# DFL_DATA lets several checkouts (e.g. git worktrees) share one dataset cache.
+DATA_ROOT = Path(os.environ.get("DFL_DATA", Path(__file__).resolve().parents[2] / "datasets"))
 
 
 @dataclass(frozen=True)

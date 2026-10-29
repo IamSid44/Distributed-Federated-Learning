@@ -1,0 +1,240 @@
+"""The round lifecycle as a replicated state machine (workflow section 6).
+
+`apply` is the only way state changes, it is called with committed log entries
+in log order, and it is deterministic: no clocks, no randomness, no I/O. Any
+replica that applies the same entries reaches the same state, which is what
+lets a new Raft leader pick up a round where the old one died.
+
+Commands that are invalid in the current state (a second accept for the same
+client, an accept for a closed round, ...) are recorded as rejected no-ops
+rather than raising, so a bad proposal can never wedge the log. The leader
+validates before proposing; `apply` re-validates so safety does not depend on it.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import asdict, dataclass, field
+from enum import StrEnum
+
+from dfl.common.hashing import json_hash
+from dfl.proto import fl_pb2 as pb
+
+
+class Phase(StrEnum):
+    KEYS = "keys"
+    COLLECTING = "collecting"
+    SURVIVORS = "survivors_committed"
+    AGGREGATED = "aggregated"
+    COMMITTED = "committed"
+    ABORTED = "aborted"
+
+
+@dataclass
+class Accepted:
+    update_hash: str
+    n_samples: int
+    weight: float
+
+
+@dataclass
+class RoundState:
+    round_id: int
+    base_model_hash: str
+    cohort: list[str]
+    deadline_unix_ms: int
+    config_hash: str
+    secagg: bool
+    phase: Phase
+    accepted: dict[str, Accepted] = field(default_factory=dict)
+    survivors: list[str] = field(default_factory=list)
+    dropouts: list[str] = field(default_factory=list)
+    result_hash: str = ""
+    accepted_set_hash: str = ""
+    model_hash: str = ""
+    abort_reason: str = ""
+
+    @property
+    def closed(self) -> bool:
+        return self.phase in (Phase.COMMITTED, Phase.ABORTED)
+
+    def accepted_set_digest(self) -> str:
+        return accepted_set_hash(self.round_id, self.accepted)
+
+
+def accepted_set_hash(round_id: int, accepted: dict[str, Accepted]) -> str:
+    """Hash of the accepted set in sorted client order; logged with AGGREGATED, checked by C3."""
+    rows = [[c, a.update_hash, a.n_samples, a.weight] for c, a in sorted(accepted.items())]
+    return json_hash([round_id, rows])
+
+
+class RoundStateMachine:
+    def __init__(self) -> None:
+        self.rounds: dict[int, RoundState] = {}
+        self.current: int | None = None          # the open round, if any
+        self.model_hash: str = ""                # latest committed global model
+        self.committed_rounds: int = 0
+        self.next_round_id: int = 0
+        self.applied_index: int = 0
+        self.rejected: list[tuple[int, str]] = []  # (log index, reason), for checkers
+
+    # ------------------------------------------------------------------ queries
+    def open_round(self) -> RoundState | None:
+        return self.rounds.get(self.current) if self.current is not None else None
+
+    # ------------------------------------------------------------------ apply
+    def apply(self, index: int, cmd: pb.RoundCommand) -> bool:
+        """Apply one committed entry. Returns False if it was a rejected no-op."""
+        if index <= self.applied_index:
+            raise ValueError(f"entry {index} applied out of order (applied up to {self.applied_index})")
+        self.applied_index = index
+        kind = cmd.WhichOneof("cmd")
+        handler = getattr(self, f"_apply_{kind}", None)
+        if handler is None:
+            return self._reject(index, f"unknown command {kind}")
+        reason = handler(getattr(cmd, kind))
+        if reason:
+            return self._reject(index, reason)
+        return True
+
+    def _reject(self, index: int, reason: str) -> bool:
+        self.rejected.append((index, reason))
+        return False
+
+    def _round(self, round_id: int, *, open_only: bool = True) -> RoundState | str:
+        r = self.rounds.get(round_id)
+        if r is None:
+            return f"no round {round_id}"
+        if open_only and r.closed:
+            return f"round {round_id} is {r.phase}"
+        return r
+
+    def _apply_open(self, c: pb.OpenRound) -> str | None:
+        if self.current is not None:
+            return f"round {self.current} still open"
+        if c.round_id != self.next_round_id:
+            return f"round id {c.round_id} != expected {self.next_round_id}"
+        if self.model_hash and c.base_model_hash != self.model_hash:
+            return "base model is not the latest committed model"
+        self.rounds[c.round_id] = RoundState(
+            round_id=c.round_id,
+            base_model_hash=c.base_model_hash,
+            cohort=sorted(c.cohort),
+            deadline_unix_ms=c.deadline_unix_ms,
+            config_hash=c.config_hash,
+            secagg=c.secagg,
+            phase=Phase.KEYS if c.secagg else Phase.COLLECTING,
+        )
+        if not self.model_hash:  # genesis: the first round's base is the initial model
+            self.model_hash = c.base_model_hash
+        self.current = c.round_id
+        self.next_round_id = c.round_id + 1
+        return None
+
+    def _apply_extend(self, c: pb.DeadlineExtended) -> str | None:
+        r = self._round(c.round_id)
+        if isinstance(r, str):
+            return r
+        if r.phase not in (Phase.KEYS, Phase.COLLECTING):
+            return f"cannot extend in phase {r.phase}"
+        r.deadline_unix_ms = max(r.deadline_unix_ms, c.deadline_unix_ms)
+        return None
+
+    def _apply_keys(self, c: pb.KeysCommitted) -> str | None:
+        r = self._round(c.round_id)
+        if isinstance(r, str):
+            return r
+        if r.phase != Phase.KEYS:
+            return f"keys in phase {r.phase}"
+        r.phase = Phase.COLLECTING
+        return None
+
+    def _apply_accept(self, c: pb.UpdateAccepted) -> str | None:
+        r = self._round(c.round_id)
+        if isinstance(r, str):
+            return r
+        if r.phase != Phase.COLLECTING:
+            return f"accept in phase {r.phase}"
+        if c.client_id not in r.cohort:
+            return f"{c.client_id} not in cohort"
+        if c.client_id in r.accepted:  # at most once per round (C2), whatever the leader did
+            return f"{c.client_id} already accepted"
+        if c.weight <= 0:
+            return "non-positive weight"
+        r.accepted[c.client_id] = Accepted(c.update_hash, int(c.n_samples), float(c.weight))
+        return None
+
+    def _apply_survivors(self, c: pb.SurvivorsCommitted) -> str | None:
+        r = self._round(c.round_id)
+        if isinstance(r, str):
+            return r
+        if not r.secagg or r.phase != Phase.COLLECTING:
+            return f"survivors in phase {r.phase}"
+        r.survivors, r.dropouts = sorted(c.survivors), sorted(c.dropouts)
+        r.phase = Phase.SURVIVORS
+        return None
+
+    def _apply_aggregated(self, c: pb.Aggregated) -> str | None:
+        r = self._round(c.round_id)
+        if isinstance(r, str):
+            return r
+        if r.phase not in (Phase.COLLECTING, Phase.SURVIVORS):
+            return f"aggregated in phase {r.phase}"
+        if c.accepted_set_hash != r.accepted_set_digest():
+            return "accepted set hash does not match the log"
+        r.result_hash, r.accepted_set_hash = c.result_hash, c.accepted_set_hash
+        r.phase = Phase.AGGREGATED
+        return None
+
+    def _apply_committed(self, c: pb.Committed) -> str | None:
+        r = self._round(c.round_id)
+        if isinstance(r, str):
+            return r
+        if r.phase != Phase.AGGREGATED:
+            return f"commit in phase {r.phase}"
+        if c.accepted_count != len(r.accepted):
+            return "accepted count mismatch"
+        r.model_hash = c.model_hash
+        r.phase = Phase.COMMITTED
+        self.model_hash = c.model_hash
+        self.committed_rounds += 1
+        self.current = None
+        return None
+
+    def _apply_aborted(self, c: pb.Aborted) -> str | None:
+        r = self._round(c.round_id)
+        if isinstance(r, str):
+            return r
+        r.phase = Phase.ABORTED
+        r.abort_reason = c.reason
+        self.current = None
+        return None
+
+    # ------------------------------------------------------------------ snapshots
+    def snapshot(self) -> bytes:
+        state = {
+            "rounds": {k: {**asdict(v), "phase": v.phase.value} for k, v in self.rounds.items()},
+            "current": self.current,
+            "model_hash": self.model_hash,
+            "committed_rounds": self.committed_rounds,
+            "next_round_id": self.next_round_id,
+            "applied_index": self.applied_index,
+            "rejected": self.rejected,
+        }
+        return json.dumps(state, sort_keys=True).encode()
+
+    @classmethod
+    def restore(cls, data: bytes) -> RoundStateMachine:
+        s = json.loads(data)
+        sm = cls()
+        for k, v in s["rounds"].items():
+            v["phase"] = Phase(v["phase"])
+            v["accepted"] = {c: Accepted(**a) for c, a in v["accepted"].items()}
+            sm.rounds[int(k)] = RoundState(**v)
+        sm.current = s["current"]
+        sm.model_hash = s["model_hash"]
+        sm.committed_rounds = s["committed_rounds"]
+        sm.next_round_id = s["next_round_id"]
+        sm.applied_index = s["applied_index"]
+        sm.rejected = [tuple(x) for x in s["rejected"]]
+        return sm

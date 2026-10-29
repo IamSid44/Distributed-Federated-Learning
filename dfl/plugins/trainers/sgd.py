@@ -51,7 +51,14 @@ class SGDTrainer(Trainer):
         gen = torch_gen(ctx.root_seed, "batches", shard.client_id, ctx.round_id)
         total_loss, steps = 0.0, 0
         max_steps = c.get("max_local_steps")  # FedSGD-style runs cap the steps
+        should_stop = ctx.extra.get("should_stop")  # deployment: abandon work for a superseded round
+
+        def done() -> bool:
+            return (max_steps is not None and steps >= int(max_steps)) or bool(should_stop and should_stop())
+
         for _ in range(int(c["local_epochs"])):
+            if done():
+                break
             perm = torch.randperm(n, generator=gen).to(self.device)
             for start in range(0, n, bs):
                 idx = perm[start : start + bs]
@@ -65,10 +72,8 @@ class SGDTrainer(Trainer):
                 opt.step()
                 total_loss += float(loss.detach())
                 steps += 1
-                if max_steps is not None and steps >= int(max_steps):
+                if done():
                     break
-            if max_steps is not None and steps >= int(max_steps):
-                break
 
         delta = flatten_state(model) - model_state
         return delta, n, total_loss / max(steps, 1)

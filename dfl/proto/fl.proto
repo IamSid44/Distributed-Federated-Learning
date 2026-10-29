@@ -144,6 +144,8 @@ message SubmitUpdateRequest {
   double weight = 5;           // aggregation weight actually applied by the client pipeline
   bool masked = 6;
   bytes signature = 7;         // reserved
+  uint64 bytes_down = 8;       // this round: model blob fetched by the client
+  uint64 bytes_up = 9;         // this round: update blob uploaded by the client
 }
 
 message SubmitAck {
@@ -184,6 +186,12 @@ message RoundAborted {
   string reason = 2;
 }
 
+message TrainingFinished {
+  Fence fence = 1;
+  string model_hash = 2;
+  uint32 committed_rounds = 3;
+}
+
 message CoordinatorEvent {
   oneof event {
     RoundStart round_start = 1;
@@ -192,6 +200,7 @@ message CoordinatorEvent {
     UnmaskRequest unmask_request = 4;
     RoundCommitted round_committed = 5;
     RoundAborted round_aborted = 6;
+    TrainingFinished finished = 7;
   }
 }
 

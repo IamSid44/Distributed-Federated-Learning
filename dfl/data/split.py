@@ -119,6 +119,17 @@ def quantity(
     return Split("quantity", {"beta": beta}, [np.sort(o) for o in out])
 
 
+def split_for_run(cfg: dict[str, Any], labels: np.ndarray) -> Split:
+    """The split a run uses. Emulation and deployment both call this, so they agree."""
+    from dfl.common.seeds import rng
+
+    return make_split(cfg["split"], labels, int(cfg["clients"]["n"]), rng(int(cfg["seed"]), "split"))
+
+
+def client_id(index: int) -> str:
+    return f"c{index:03d}"
+
+
 def make_split(cfg: dict[str, Any], labels: np.ndarray, n_clients: int, rng: np.random.Generator) -> Split:
     kind = cfg["kind"]
     if kind == "iid":

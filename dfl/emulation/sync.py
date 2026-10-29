@@ -19,7 +19,7 @@ from dfl.common.hashing import tensor_hash
 from dfl.common.seeds import rng, set_global_determinism
 from dfl.core.round_policy import DeadlinePolicy, Outcome, cohort_size
 from dfl.data.datasets import TensorDataset, load_dataset
-from dfl.data.split import Split, make_split
+from dfl.data.split import Split, client_id, split_for_run
 from dfl.interfaces import ClientInfo, RoundContext, Shard, WeightedInput
 from dfl.plugins.aggregators import build_aggregator
 from dfl.plugins.selectors import SELECTORS
@@ -56,16 +56,14 @@ class Federation:
         self.device = torch.device(device)
 
         self.ds = load_dataset(cfg["dataset"]["name"]).to(self.device)
-        labels = self.ds.y_train.cpu().numpy()
-        n = int(cfg["clients"]["n"])
-        self.split = make_split(cfg["split"], labels, n, rng(self.seed, "split"))
+        self.split = split_for_run(cfg, self.ds.y_train.cpu().numpy())
 
         sim = cfg["sim"]
         slow = {int(k): float(v) for k, v in (sim.get("slowdown") or {}).items()}
         crash = {int(k): int(v) for k, v in (sim.get("crash") or {}).items()}
         self.clients = []
         for i, ix in enumerate(self.split.indices):
-            cid = f"c{i:03d}"
+            cid = client_id(i)
             t = torch.as_tensor(ix, device=self.device)
             shard = Shard(cid, self.ds.x_train[t], self.ds.y_train[t])
             self.clients.append(EmuClient(i, cid, shard, slow.get(i, 1.0), crash.get(i)))

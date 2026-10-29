@@ -65,6 +65,21 @@ DEFAULTS: dict[str, Any] = {
     },
     "comm": {"bytes_per_param": 4},
     "eval": {"every": 1},
+    # Deployment mode: real processes over gRPC.
+    "deploy": {
+        "coordinator": "127.0.0.1:7000",
+        "blobs": ["127.0.0.1:7100", "127.0.0.1:7101"],
+        "state_dir": "state",          # coordinator log and client state, under the run dir
+        "client_device": "auto",       # cuda when available (5 clients ~ 2.5 GB), else cpu
+        "abandon_stale": False,        # False: a late client still submits and is REJECTED_LATE
+        "coordinator_device": "cpu",
+        "heartbeat_s": 2.0,
+        "dead_after_s": 6.0,           # missed heartbeats before the Selector skips a client
+        "rpc_timeout_s": 5.0,
+        "rpc_retries": 3,
+        "start_timeout_s": 120.0,      # wait this long for N clients to join
+        "early_close": True,           # close collection once every cohort member is accepted
+    },
 }
 
 
