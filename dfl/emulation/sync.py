@@ -83,6 +83,7 @@ class Federation:
         self.sim_clock = 0.0
         self.cum_bytes = 0
         self.diverged = False
+        self.stalled = False
         self._setup_adversary()
 
     # ------------------------------------------------------------------ WS3 setup
@@ -168,9 +169,13 @@ class Federation:
         bytes_up = self.model_bytes * len(uploaded)
         self.cum_bytes += bytes_down + bytes_up
         finite = [a for a in arrivals.values() if math.isfinite(a)]
-        round_time = decision.deadline_s if decision.outcome is Outcome.ABORT else min(
-            decision.deadline_s, max((arrivals[c] for c in decision.accepted), default=0.0)
-        )
+        # The coordinator cannot know a missing client will never arrive, so a round closes early
+        # only when the whole cohort is in; otherwise it lasts until the (possibly extended) deadline.
+        # This matches deployment, where early_close fires only once every cohort member is accepted.
+        if len(decision.accepted) == len(cohort) and decision.outcome is not Outcome.ABORT:
+            round_time = max((arrivals[c] for c in decision.accepted), default=0.0)
+        else:
+            round_time = decision.deadline_s
         self.sim_clock += round_time
 
         row: dict[str, Any] = {
@@ -268,7 +273,10 @@ class Federation:
         while self.committed < target:
             attempts += 1
             if attempts > max_attempts_factor * target:
-                raise RuntimeError(f"gave up: {attempts} attempts for {self.committed} committed rounds")
+                # Fewer than K clients can make the deadline, so every round aborts and reopens:
+                # the system is safe but cannot progress. That is a result (liveness lost), not a crash.
+                self.stalled = True
+                break
             row = self.run_round()
             if log:
                 log(row)

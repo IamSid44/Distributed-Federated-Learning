@@ -47,7 +47,10 @@ def main(argv: list[str] | None = None) -> str:
 
     # diverged: an update blew the model up (non-finite or out of fixed-point range) and the run
     # stopped there; the reported model is the last finite one.
+    # stalled: rounds kept aborting (fewer than K clients could make the deadline) until the
+    # attempt budget ran out; the reported model is the last committed one.
     run.finish(final_test_acc=final["accuracy"], final_test_loss=final["loss"], diverged=fed.diverged,
+               stalled=fed.stalled,
                final_model_sha256=tensor_hash(fed.global_model), committed=fed.committed,
                attempts=fed.round_id)
     print(f"run {run.run_id}: final acc {final['accuracy']:.4f}  -> {run.dir}")
