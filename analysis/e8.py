@@ -34,7 +34,7 @@ def load(prefix: str = "e8") -> pd.DataFrame:
         m = pd.read_json(d / "metrics.jsonl", lines=True)
         last = m.dropna(subset=["test_acc"]).iloc[-1]
         rows.append({"defense": defense, "attack": attack, "frac": frac, "run_id": meta["run_id"],
-                     "acc": float(meta["final_test_acc"]),
+                     "acc": float(meta["final_test_acc"]), "diverged": bool(meta.get("diverged", False)),
                      "asr": float(last["asr"]) if "asr" in last else np.nan})
     return pd.DataFrame(rows)
 
@@ -42,11 +42,13 @@ def load(prefix: str = "e8") -> pd.DataFrame:
 def heatmap(df: pd.DataFrame, value: str, attacks: list[str], title: str, out: Path, cmap: str) -> None:
     cols = [(a, f) for a in attacks for f in FRACS]
     grid = np.full((len(DEFENSES), len(cols)), np.nan)
+    div = np.zeros_like(grid, dtype=bool)
     for i, dfn in enumerate(DEFENSES):
         for j, (a, f) in enumerate(cols):
             hit = df[(df.defense == dfn) & (df.attack == a) & (df.frac == f)]
             if len(hit):
                 grid[i, j] = hit[value].mean()
+                div[i, j] = bool(hit["diverged"].any())
     fig, ax = plt.subplots(figsize=(1.0 + 0.62 * len(cols), 4.2))
     im = ax.imshow(grid, cmap=cmap, vmin=0, vmax=1, aspect="auto")
     ax.set_xticks(range(len(cols)), [f"{a}\n{f[1:]}%" for a, f in cols], fontsize=7)
@@ -54,7 +56,8 @@ def heatmap(df: pd.DataFrame, value: str, attacks: list[str], title: str, out: P
     for i in range(grid.shape[0]):
         for j in range(grid.shape[1]):
             if not np.isnan(grid[i, j]):
-                ax.text(j, i, f"{grid[i, j]:.2f}", ha="center", va="center", fontsize=6,
+                label = "div" if div[i, j] else f"{grid[i, j]:.2f}"  # diverged: the model blew up
+                ax.text(j, i, label, ha="center", va="center", fontsize=6,
                         color="white" if (grid[i, j] < 0.5) == (cmap == "viridis") else "black")
     ax.set_title(title)
     fig.colorbar(im, ax=ax, fraction=0.025)

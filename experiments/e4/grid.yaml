@@ -1,0 +1,25 @@
+# E4: how do stragglers and crashes affect progress? Emulation with the simulated clock:
+# client time = samples * E / samples_per_s * slowdown + transfer. With 12,000 samples, E = 2
+# and 4,000 samples/s an honest client needs about 6 s, so with T = 15 s a 2x straggler makes
+# it and a 3x or 5x straggler is rejected as late. Client 3 crashing at round 10 removes it
+# for good. Reported: accuracy vs simulated wall clock, rounds aborted, late rejections.
+#   python -m dfl.grid experiments/e4/grid.yaml
+base: ../spec_base.yaml
+name: e4
+seeds: [0, 1, 2]
+fixed:
+  rounds: 30
+  split.kind: iid
+  round.deadline: {policy: fixed, fixed_s: 15.0}
+axes:
+  k:
+    k2: {round.min_participants: 2}
+    k3: {round.min_participants: 3}
+    k4: {round.min_participants: 4}
+  slow:
+    s1: null
+    s3: {sim.slowdown: {4: 3.0}}
+    s5: {sim.slowdown: {4: 5.0}}
+  crash:
+    none: null
+    c10: {sim.crash: {3: 10}}

@@ -1,0 +1,30 @@
+# E6: privacy vs robustness. Inputs are first reduced to random group sums of size g, exactly
+# what grouped SecAgg hands the server; robust aggregation then runs across group means.
+# Larger g: each revealed sum hides more clients (more private) but there are fewer, more
+# diluted inputs for the robust rule to compare (less robust). g = 1: no grouping.
+#   python -m dfl.grid experiments/e6/grid.yaml
+base: ../spec_base.yaml
+name: e6
+seeds: [0, 1, 2]
+fixed:
+  clients.n: 20
+  round.min_participants: 10
+  rounds: 20
+  train.model: small_cnn
+  train.local_epochs: 1
+  split.kind: dirichlet
+  split.alpha: 0.5
+  attack.name: backdoor
+  attack.fraction: 0.2
+  attack.params: {boost: 3.0}
+axes:
+  defense:
+    median: {aggregation.aggregator: median}
+    trimmed: {aggregation.aggregator: trimmed_mean, aggregation.params: {beta: 0.25}}
+  g:
+    g1: {aggregation.group_size: 0}
+    g2: {aggregation.group_size: 2}
+    g5: {aggregation.group_size: 5}
+    g10: {aggregation.group_size: 10}
+extra:  # undefended reference
+  - {defense: fedavg, g: g1}

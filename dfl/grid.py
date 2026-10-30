@@ -85,12 +85,22 @@ def main(argv: list[str] | None = None) -> None:
     seeds = grid.get("seeds", [0])
     todo = [(n, ov, s) for n, ov, in runs for s in seeds if not finished(n, s)]
     print(f"{len(runs) * len(seeds)} runs in grid, {len(todo)} still to do", flush=True)
+    failures = []
     for i, (name, ov, seed) in enumerate(todo, 1):
         print(f"[{i}/{len(todo)}] {name} seed={seed}", flush=True)
         if a.dry_run:
             print("   ", " ".join(ov))
             continue
-        emu_run.main(["--config", base, "--quiet", f"name={name}", f"seed={seed}", *ov])
+        try:
+            emu_run.main(["--config", base, "--quiet", f"name={name}", f"seed={seed}", *ov])
+        except Exception:  # one broken run must not take the rest of the grid down
+            import traceback
+
+            traceback.print_exc()
+            failures.append(f"{name} seed={seed}")
+            print(f"   FAILED: {name} seed={seed} (continuing)", flush=True)
+    if failures:
+        print(f"{len(failures)} run(s) failed: {failures}", flush=True)
 
 
 if __name__ == "__main__":

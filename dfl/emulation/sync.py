@@ -82,6 +82,7 @@ class Federation:
         self.committed = 0
         self.sim_clock = 0.0
         self.cum_bytes = 0
+        self.diverged = False
         self._setup_adversary()
 
     # ------------------------------------------------------------------ WS3 setup
@@ -232,8 +233,23 @@ class Federation:
             sctx = RoundContext(r, self.seed, self.global_model, cfg, client_id="server",
                                 n_samples=len(self.root))
             agg_ctx.extra["server_update"] = self.trainer.train(self.global_model, self.root, sctx)[0]
-        agg = self.aggregator.aggregate(self._group(inputs, r), agg_ctx)
-        self.global_model = self.global_model + float(cfg["aggregation"]["server_lr"]) * agg
+        grouped = self._group(inputs, r)
+        if not all(torch.isfinite(i.vector).all() for i in grouped):
+            self.diverged = True  # e.g. undefended FedAvg under a sign-flip attack: that is a result
+            row["outcome"] = "diverged"
+            return row
+        try:
+            agg = self.aggregator.aggregate(grouped, agg_ctx)
+        except OverflowError:
+            self.diverged = True
+            row["outcome"] = "diverged"
+            return row
+        new_model = self.global_model + float(cfg["aggregation"]["server_lr"]) * agg
+        if not torch.isfinite(new_model).all():
+            self.diverged = True
+            row["outcome"] = "diverged"
+            return row
+        self.global_model = new_model
         self.committed += 1
         row["committed_round"] = self.committed
         row["train_loss"] = float(np.mean(losses)) if losses else float("nan")
@@ -256,6 +272,8 @@ class Federation:
             row = self.run_round()
             if log:
                 log(row)
+            if self.diverged:  # the model blew up; later rounds would only repeat that
+                break
         return self.global_model
 
     def split_manifest(self) -> dict[str, Any]:

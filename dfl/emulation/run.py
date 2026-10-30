@@ -18,6 +18,8 @@ def _fmt(row: dict) -> str:
     tag = f"r{row['round_id']:>4}"
     if row["outcome"] == "abort":
         return f"{tag} ABORT accepted={row['accepted']} late={row['late']} dropped={row['dropped']}"
+    if row["outcome"] == "diverged":
+        return f"{tag} DIVERGED: the aggregate was not finite or overflowed; stopping"
     return (f"{tag} commit#{row['committed_round']:<4} acc_n={row['accepted']}/{row['cohort']} "
             f"late={row['late']} loss={row['train_loss']:.4f}{acc} t={row['sim_clock_s']:.1f}s")
 
@@ -43,7 +45,9 @@ def main(argv: list[str] | None = None) -> str:
     final = fed.trainer.evaluate(fed.global_model, fed.ds.x_test, fed.ds.y_test)
     from dfl.common.hashing import tensor_hash
 
-    run.finish(final_test_acc=final["accuracy"], final_test_loss=final["loss"],
+    # diverged: an update blew the model up (non-finite or out of fixed-point range) and the run
+    # stopped there; the reported model is the last finite one.
+    run.finish(final_test_acc=final["accuracy"], final_test_loss=final["loss"], diverged=fed.diverged,
                final_model_sha256=tensor_hash(fed.global_model), committed=fed.committed,
                attempts=fed.round_id)
     print(f"run {run.run_id}: final acc {final['accuracy']:.4f}  -> {run.dir}")
