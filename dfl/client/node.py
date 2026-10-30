@@ -28,6 +28,7 @@ import time
 from pathlib import Path
 
 import grpc
+import numpy as np
 import torch
 
 from dfl.blobstore.pool import BlobPool
@@ -40,6 +41,7 @@ from dfl.interfaces import RoundContext, Shard
 from dfl.plugins.trainers.sgd import SGDTrainer
 from dfl.proto import fl_pb2 as pb
 from dfl.proto import fl_pb2_grpc as rpc
+from dfl.secagg.protocol import RevealRefused, RevealStore, SecAggAbort, SecAggClient, quantize
 
 log = logging.getLogger("dfl.client")
 RETRYABLE = {grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED}
@@ -68,6 +70,8 @@ class ClientNode:
         sim = cfg["sim"]
         self.slowdown = float({int(k): v for k, v in (sim.get("slowdown") or {}).items()}.get(index, 1.0))
         self.crash_round = {int(k): int(v) for k, v in (sim.get("crash") or {}).items()}.get(index)
+        drops = sim.get("sa_drop_after_share") or {}
+        self.sa_drop_round = {int(k): int(v) for k, v in drops.items()}.get(index)
         self.dropout_prob = float(sim.get("dropout_prob", 0.0))
 
         self.blobs = BlobPool(self.dcfg["blobs"])
@@ -83,6 +87,11 @@ class ClientNode:
         # round_id -> submission with no definite answer yet (lost reply, NOT_LEADER, failover)
         self.unacked: dict[int, pb.SubmitUpdateRequest] = {}
         self.abandon_stale = bool(self.dcfg.get("abandon_stale", False))
+        # Secure aggregation: per-round protocol state, and the persistent reveal record (C7).
+        self.sa: dict[int, SecAggClient] = {}
+        self.sa_meta: dict[int, tuple[int, int]] = {}
+        self.sa_trained: dict[int, asyncio.Future] = {}
+        self.reveals = RevealStore(state_dir / f"{self.cid}.reveals.json")
 
     # ------------------------------------------------------------------ persistence
     def _see_term(self, term: int) -> bool:
@@ -210,6 +219,12 @@ class ClientNode:
                 req.CopyFrom(old)
                 req.fence.CopyFrom(msg.fence)
                 asyncio.create_task(self._submit(req, resubmit=True))
+        elif kind == "key_roster":
+            asyncio.create_task(self._sa_share_keys(msg))
+        elif kind == "share_bundle":
+            asyncio.create_task(self._sa_submit(msg))
+        elif kind == "unmask_request":
+            asyncio.create_task(self._sa_unmask(msg))
         elif kind == "finished":
             log.info("%s: training finished after %d rounds", self.cid, msg.committed_rounds)
             return True
@@ -224,12 +239,16 @@ class ClientNode:
         if rng(self.seed, "dropout", r, self.cid).random() < self.dropout_prob:
             self._event(kind="round", round_id=r, status="dropped_out")
             return
+        if rs.secagg:
+            await self._sa_begin(rs)  # advertise keys right away; training runs meanwhile
         async with self.round_lock:
             if r < self.newest_round:
                 # A newer round was announced while this one waited behind a slow one: it is
                 # certainly late, so do not even start. (The round in flight still finishes and
                 # submits, and the leader rejects it as late; that is the behaviour E4 measures.)
                 self._event(kind="round", round_id=r, status="skipped_superseded")
+                if r in self.sa_trained:
+                    self.sa_trained[r].cancel()
                 return
             await self._train_and_submit(rs)
 
@@ -249,6 +268,11 @@ class ClientNode:
             await asyncio.sleep((self.slowdown - 1.0) * train_s)
         if self.abandon_stale and self.newest_round > r:
             self._event(kind="round", round_id=r, status="abandoned_stale", train_s=train_s)
+            if r in self.sa_trained:
+                self.sa_trained[r].cancel()
+            return
+        if rs.secagg:  # the masked upload happens once the ShareBundle arrives
+            self.sa_trained[r].set_result((delta.cpu(), n_k, loss, train_s, len(model_bytes), t0))
             return
 
         weight = float(n_k) if self.cfg["aggregation"]["weighting"] == "samples" else 1.0
@@ -262,6 +286,104 @@ class ClientNode:
                     loss=loss, train_s=train_s, total_s=time.monotonic() - t0, replicas=replicas,
                     bytes_down=len(model_bytes), bytes_up=len(data))
         log.info("%s round %d: %s (train %.1fs, loss %.4f)", self.cid, r, status, train_s, loss)
+
+    # ------------------------------------------------------------------ secure aggregation
+    async def _sa_begin(self, rs: pb.RoundStart) -> None:
+        """SecAgg round 0: fresh keys for this round, advertised to the leader."""
+        r, p = rs.fence.round_id, rs.secagg_params
+        if r in self.sa:
+            return
+        self.sa[r] = SecAggClient(self.cid, r, p.group_id, p.threshold, self.reveals)
+        self.sa_meta[r] = (p.scale_bits, len(p.group_members))
+        self.sa_trained[r] = asyncio.get_running_loop().create_future()
+        for old in [k for k in self.sa if k < r - 2]:  # keep a little history for failovers
+            self.sa.pop(old, None)
+            self.sa_meta.pop(old, None)
+            self.sa_trained.pop(old, None)
+        c_pk, s_pk = self.sa[r].advertise()
+        try:
+            ack = await self._call("AdvertiseKeys", pb.AdvertiseKeysRequest(
+                fence=rs.fence, client_id=self.cid, c_pk=c_pk, s_pk=s_pk))
+            self._event(kind="sa_advertise", round_id=r, status=pb.Status.Name(ack.status))
+        except grpc.aio.AioRpcError as e:
+            self._event(kind="sa_advertise", round_id=r, status=f"rpc_error:{e.code().name}")
+
+    async def _sa_share_keys(self, msg: pb.KeyRoster) -> None:
+        """SecAgg round 1: Shamir-share our secrets to the roster, each share encrypted for its recipient."""
+        r = msg.fence.round_id
+        sa = self.sa.get(r)
+        if sa is None or msg.group_id != sa.group_id:
+            return
+        roster = {k.client_id: (k.c_pk, k.s_pk) for k in msg.keys}
+        try:
+            cts = sa.share_keys(roster)
+            await self._call("ShareKeys", pb.ShareKeysRequest(
+                fence=msg.fence, client_id=self.cid,
+                shares=[pb.EncryptedShare(from_client=self.cid, to_client=j, ciphertext=c)
+                        for j, c in sorted(cts.items())]))
+        except (SecAggAbort, grpc.aio.AioRpcError) as e:
+            self._event(kind="sa_share", round_id=r, status=f"failed:{e}")
+            return
+        if self.sa_drop_round is not None and r >= self.sa_drop_round:
+            # In U2 (shares sent) but never uploads: the server must rebuild this client's
+            # s_sk from survivors' shares to strip the pairwise masks it leaves behind.
+            log.warning("%s: dying after sharing keys in round %d", self.cid, r)
+            self._event(kind="crash_after_share", round_id=r)
+            os._exit(137)
+
+    async def _sa_submit(self, msg: pb.ShareBundle) -> None:
+        """SecAgg round 2: mask the quantized weighted update and upload it."""
+        r = msg.fence.round_id
+        sa, fut = self.sa.get(r), self.sa_trained.get(r)
+        if sa is None or fut is None:
+            return
+        try:
+            delta, n_k, loss, train_s, bytes_down, t0 = await fut
+        except asyncio.CancelledError:
+            return
+        scale, group_size = self.sa_meta[r]
+        w = (float(n_k) if self.cfg["aggregation"]["weighting"] == "samples" else 1.0) \
+            / float(self.cfg["secagg"]["weight_ref"])
+        x = np.concatenate([delta.numpy().astype(np.float64) * w, [w]])
+        q, saturated = quantize(x, scale, group_size, rng(self.seed, "quant", self.cid, r))
+        incoming = {s.from_client: s.ciphertext for s in msg.shares if s.to_client == self.cid}
+        try:
+            y = await asyncio.to_thread(sa.masked_input, incoming, q)
+        except (SecAggAbort, ValueError) as e:
+            self._event(kind="round", round_id=r, status=f"sa_mask_failed:{e}")
+            return
+        data = vector_to_bytes(torch.from_numpy(y.view(np.int32)))
+        update_hash, replicas = await asyncio.to_thread(self.blobs.put, data, "update")
+        req = pb.SubmitUpdateRequest(fence=msg.fence, client_id=self.cid, update_hash=update_hash,
+                                     n_samples=n_k, weight=w, masked=True, bytes_down=bytes_down,
+                                     bytes_up=len(data))
+        status = await self._submit(req)
+        self._event(kind="round", round_id=r, status=status, update_hash=update_hash, n=n_k, loss=loss,
+                    train_s=train_s, total_s=time.monotonic() - t0, replicas=replicas, masked=True,
+                    saturated=saturated, bytes_down=bytes_down, bytes_up=len(data))
+        log.info("%s round %d (masked): %s (train %.1fs, loss %.4f)", self.cid, r, status, train_s, loss)
+
+    async def _sa_unmask(self, msg: pb.UnmaskRequest) -> None:
+        """SecAgg round 3: reveal shares, but never both types for one peer (checked and persisted
+        before anything is sent, so no leader, old or new, can extract the other type)."""
+        r = msg.fence.round_id
+        sa = self.sa.get(r)
+        if sa is None:
+            return
+        try:
+            b_sh, s_sh = sa.unmask(list(msg.survivors), list(msg.dropouts))
+        except RevealRefused as e:
+            self._event(kind="reveal_refused", round_id=r, reason=str(e), term=msg.fence.term)
+            log.warning("%s refused unmask request for round %d: %s", self.cid, r, e)
+            return
+        self._event(kind="reveal", round_id=r, term=msg.fence.term, b=sorted(b_sh), s=sorted(s_sh))
+        try:
+            await self._call("Unmask", pb.UnmaskResponse(
+                fence=msg.fence, client_id=self.cid,
+                self_mask_shares=[pb.RevealedShare(owner=o, share=s) for o, s in sorted(b_sh.items())],
+                key_shares=[pb.RevealedShare(owner=o, share=s) for o, s in sorted(s_sh.items())]))
+        except grpc.aio.AioRpcError as e:
+            self._event(kind="reveal_send_failed", round_id=r, error=e.code().name)
 
     DEFINITE = {"ACCEPTED", "DUPLICATE", "REJECTED_LATE", "REJECTED_CONFLICT", "REJECTED_NOT_IN_COHORT",
                 "REJECTED_BAD_HASH"}

@@ -9,13 +9,14 @@ from dfl.raft.core import AppendReply, RaftCore, Role, VoteReply
 from dfl.raft.sim import SimConfig, Violation, run_seed
 
 
+# Kept small so the suite stays fast; the gate is `python -m dfl.raft.sim --seeds 10000`.
 def test_harness_passes_on_correct_core():
-    for seed in range(150):
+    for seed in range(60):
         run_seed(seed)
 
 
 def test_five_node_cluster():
-    for seed in range(40):
+    for seed in range(15):
         run_seed(seed, SimConfig(nodes=5))
 
 

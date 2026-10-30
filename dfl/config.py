@@ -62,6 +62,7 @@ DEFAULTS: dict[str, Any] = {
         "slowdown": {},            # {client_index: factor}, e.g. {4: 5.0}
         "dropout_prob": 0.0,       # per client per round
         "crash": {},               # {client_index: round from which it is dead}
+        "sa_drop_after_share": {}, # deployment, SecAgg: {client_index: round}; dies after sending shares
     },
     "comm": {"bytes_per_param": 4},
     "eval": {"every": 1},
@@ -84,6 +85,16 @@ DEFAULTS: dict[str, Any] = {
         # stalls; a Python coordinator can block for longer while aggregating, so deployment
         # uses longer timeouts (the simulator keeps the paper's values).
         "raft": {"election_timeout_ms": [1000, 2000], "heartbeat_ms": 100, "rpc_timeout_s": 0.5},
+    },
+    # Secure aggregation (Bonawitz et al. 2017), deployment mode.
+    "secagg": {
+        "enabled": False,
+        "group_size": 0,             # 0: the whole cohort is one group; g > 0: random groups of ~g
+        "threshold_frac": 0.667,     # t = ceil(frac * group size), at least 2
+        "scale_bits": 16,            # fixed-point scale 2^s; sums of a group cannot wrap mod 2^32
+        "weight_ref": 65536,         # client sends w = n_k / weight_ref (<= 1) and w * delta
+        "keys_timeout_s": 10.0,      # per key round (advertise, share)
+        "unmask_timeout_s": 10.0,
     },
     # Deterministic fault injection. failpoints: [{round: 3, point: after_aggregated}, ...]
     "chaos": {"failpoints": []},

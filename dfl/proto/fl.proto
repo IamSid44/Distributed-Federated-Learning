@@ -238,10 +238,15 @@ message Group {
   uint32 threshold = 3;
 }
 
-message KeysCommitted {        // U1 per group
+// Per group, after key sharing and before any client masks: key_holders is U2, the
+// clients that advertised keys and sent their shares, i.e. exactly the peers every
+// member masks against. roster_hash names a blob with all U1 public keys, which a
+// new leader needs to strip the masks of clients that drop out later.
+message KeysCommitted {
   uint64 round_id = 1;
   uint32 group_id = 2;
   repeated string key_holders = 3;
+  string roster_hash = 4;
 }
 
 message DeadlineExtended {

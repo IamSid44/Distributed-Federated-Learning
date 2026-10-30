@@ -47,8 +47,9 @@ class RoundState:
     secagg: bool
     phase: Phase
     accepted: dict[str, Accepted] = field(default_factory=dict)
-    survivors: list[str] = field(default_factory=list)
-    dropouts: list[str] = field(default_factory=list)
+    # SecAgg only. group_id -> {members, threshold, key_holders (U2) or None,
+    # roster_hash, survivors or None, dropouts}. Plain JSON types, for snapshots.
+    groups: dict[int, dict] = field(default_factory=dict)
     result_hash: str = ""
     accepted_set_hash: str = ""
     model_hash: str = ""
@@ -60,6 +61,12 @@ class RoundState:
 
     def accepted_set_digest(self) -> str:
         return accepted_set_hash(self.round_id, self.accepted)
+
+    def group_of(self, client_id: str) -> int | None:
+        for gid, g in self.groups.items():
+            if client_id in g["members"]:
+                return gid
+        return None
 
 
 def accepted_set_hash(round_id: int, accepted: dict[str, Accepted]) -> str:
@@ -125,6 +132,20 @@ class RoundStateMachine:
             secagg=c.secagg,
             phase=Phase.KEYS if c.secagg else Phase.COLLECTING,
         )
+        if c.secagg:
+            seen: set[str] = set()
+            for g in c.groups:
+                members = sorted(g.members)
+                if seen & set(members) or not set(members) <= set(c.cohort):
+                    del self.rounds[c.round_id]
+                    return "groups overlap or leave the cohort"
+                seen |= set(members)
+                self.rounds[c.round_id].groups[g.group_id] = {
+                    "members": members, "threshold": int(g.threshold), "key_holders": None,
+                    "roster_hash": "", "survivors": None, "dropouts": []}
+            if not c.groups:
+                del self.rounds[c.round_id]
+                return "secagg round without groups"
         if not self.model_hash:  # genesis: the first round's base is the initial model
             self.model_hash = c.base_model_hash
         self.current = c.round_id
@@ -146,7 +167,14 @@ class RoundStateMachine:
             return r
         if r.phase != Phase.KEYS:
             return f"keys in phase {r.phase}"
-        r.phase = Phase.COLLECTING
+        g = r.groups.get(c.group_id)
+        if g is None or g["key_holders"] is not None:
+            return f"group {c.group_id} unknown or keys already committed"
+        if not set(c.key_holders) <= set(g["members"]):
+            return "key holders outside the group"
+        g["key_holders"], g["roster_hash"] = sorted(c.key_holders), c.roster_hash
+        if all(x["key_holders"] is not None for x in r.groups.values()):
+            r.phase = Phase.COLLECTING  # every member now knows exactly whom it masks against
         return None
 
     def _apply_accept(self, c: pb.UpdateAccepted) -> str | None:
@@ -161,17 +189,33 @@ class RoundStateMachine:
             return f"{c.client_id} already accepted"
         if c.weight <= 0:
             return "non-positive weight"
+        if r.secagg:
+            g = r.groups.get(r.group_of(c.client_id))
+            if g is None or c.client_id not in (g["key_holders"] or []):
+                return f"{c.client_id} is not a key holder of its group"
+            if g["survivors"] is not None:
+                return f"{c.client_id}: its group's survivor set is already committed"
         r.accepted[c.client_id] = Accepted(c.update_hash, int(c.n_samples), float(c.weight))
         return None
 
     def _apply_survivors(self, c: pb.SurvivorsCommitted) -> str | None:
+        """Fixes S and D for one group. After this, no input from the group is accepted and
+        unmask requests may name only these sets (consensus-backed unmasking, section 6)."""
         r = self._round(c.round_id)
         if isinstance(r, str):
             return r
         if not r.secagg or r.phase != Phase.COLLECTING:
             return f"survivors in phase {r.phase}"
-        r.survivors, r.dropouts = sorted(c.survivors), sorted(c.dropouts)
-        r.phase = Phase.SURVIVORS
+        g = r.groups.get(c.group_id)
+        if g is None or g["survivors"] is not None:
+            return f"group {c.group_id} unknown or survivors already committed"
+        holders = set(g["key_holders"] or [])
+        S, D = set(c.survivors), set(c.dropouts)
+        if S & D or (S | D) != holders or not S <= set(r.accepted):
+            return "survivor/dropout sets must partition U2, and survivors must be accepted"
+        g["survivors"], g["dropouts"] = sorted(S), sorted(D)
+        if all(x["survivors"] is not None for x in r.groups.values()):
+            r.phase = Phase.SURVIVORS
         return None
 
     def _apply_aggregated(self, c: pb.Aggregated) -> str | None:
@@ -230,6 +274,7 @@ class RoundStateMachine:
         for k, v in s["rounds"].items():
             v["phase"] = Phase(v["phase"])
             v["accepted"] = {c: Accepted(**a) for c, a in v["accepted"].items()}
+            v["groups"] = {int(g): x for g, x in v.get("groups", {}).items()}  # JSON keys are strings
             sm.rounds[int(k)] = RoundState(**v)
         sm.current = s["current"]
         sm.model_hash = s["model_hash"]

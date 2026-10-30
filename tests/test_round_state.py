@@ -69,6 +69,52 @@ def test_snapshot_roundtrip():
     assert again.snapshot() == sm.snapshot()
 
 
+def _secagg_round(sm, members=("c0", "c1", "c2", "c3"), t=3):
+    return sm.apply(sm.applied_index + 1, cmd(open=pb.OpenRound(
+        round_id=sm.next_round_id, base_model_hash=sm.model_hash or H, cohort=list(members),
+        deadline_unix_ms=1, secagg=True, groups=[pb.Group(group_id=0, members=list(members), threshold=t)])))
+
+
+def _keys(sm, holders, r=0):
+    return sm.apply(sm.applied_index + 1, cmd(keys=pb.KeysCommitted(
+        round_id=r, group_id=0, key_holders=list(holders), roster_hash="f" * 64)))
+
+
+def _survivors(sm, S, D, r=0):
+    return sm.apply(sm.applied_index + 1, cmd(survivors=pb.SurvivorsCommitted(
+        round_id=r, group_id=0, survivors=list(S), dropouts=list(D))))
+
+
+def test_secagg_accepts_only_key_holders_and_only_before_survivors_commit():
+    sm = RoundStateMachine()
+    _secagg_round(sm)
+    assert not accept(sm, 0, "c0")                       # KEYS phase: nothing accepted yet
+    assert _keys(sm, ["c0", "c1", "c2"])                 # c3 never shared keys
+    assert sm.rounds[0].phase == Phase.COLLECTING
+    assert not accept(sm, 0, "c3")                       # not in U2: its input could not unmask
+    assert accept(sm, 0, "c0") and accept(sm, 0, "c1")
+    assert _survivors(sm, ["c0", "c1"], ["c2"])
+    assert sm.rounds[0].phase == Phase.SURVIVORS
+    assert not accept(sm, 0, "c2")                       # S and D are fixed: too late for c2
+
+
+def test_survivor_sets_must_partition_u2_and_cannot_change():
+    sm = RoundStateMachine()
+    _secagg_round(sm)
+    _keys(sm, ["c0", "c1", "c2"])
+    accept(sm, 0, "c0")
+    accept(sm, 0, "c1")
+    assert not _survivors(sm, ["c0", "c1", "c2"], [])    # c2 has no accepted input
+    assert not _survivors(sm, ["c0"], ["c2"])            # c1 missing from both sets
+    assert not _survivors(sm, ["c0", "c1"], ["c1", "c2"])  # overlap
+    assert _survivors(sm, ["c0", "c1"], ["c2"])
+    # A second leader cannot re-commit different sets to unlock other shares (C7 by consensus).
+    assert not _survivors(sm, ["c0"], ["c1", "c2"])
+    assert sm.rounds[0].groups[0]["survivors"] == ["c0", "c1"]
+    again = RoundStateMachine.restore(sm.snapshot())
+    assert again.snapshot() == sm.snapshot()
+
+
 def test_local_log_replays_after_restart_and_bumps_term(tmp_path):
     async def go():
         log1 = LocalLog(tmp_path)

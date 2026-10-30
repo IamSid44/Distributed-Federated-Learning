@@ -13,8 +13,9 @@ checked against the logged result hash, then committed.
 
 Failpoints (config `chaos.failpoints`, a list of {round, point}) make the
 leader exit abruptly at an exact point of an exact round, once per run. They
-drive experiment E5. Points, in round order: before_open, after_open,
-collecting, after_deadline, after_aggregated, after_committed.
+drive experiment E5. Points, in round order: before_open, after_open, keys
+(SecAgg), collecting, after_deadline, unmasking (SecAgg), after_aggregated,
+after_committed.
 """
 
 from __future__ import annotations
@@ -38,6 +39,7 @@ from dfl.common.seeds import rng, set_global_determinism
 from dfl.common.serialize import bytes_to_vector, vector_to_bytes
 from dfl.config import config_hash, load_config
 from dfl.coordinator.log import LocalLog, NotLeader, ReplicatedLog
+from dfl.coordinator.secagg_leader import SecAggLeaderMixin, secagg_groups_for
 from dfl.coordinator.state import Phase, RoundState
 from dfl.core.round_policy import DeadlinePolicy, cohort_size
 from dfl.data.datasets import load_dataset
@@ -52,8 +54,8 @@ from dfl.runs import Run
 
 log = logging.getLogger("dfl.coord")
 GRPC_OPTIONS = [("grpc.max_send_message_length", 64 << 20), ("grpc.max_receive_message_length", 64 << 20)]
-FAILPOINTS = ("before_open", "after_open", "collecting", "after_deadline", "after_aggregated",
-              "after_committed")
+FAILPOINTS = ("before_open", "after_open", "keys", "collecting", "after_deadline", "unmasking",
+              "after_aggregated", "after_committed")
 
 
 @dataclass
@@ -78,7 +80,7 @@ class RoundTrack:
     all_in: asyncio.Event = field(default_factory=asyncio.Event)
 
 
-class Coordinator(rpc.CoordinatorServicer):
+class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
     def __init__(self, cfg: dict, rlog: ReplicatedLog, run: Run, node_id: str = "coord-1"):
         self.cfg = cfg
         self.dcfg = cfg["deploy"]
@@ -183,8 +185,8 @@ class Coordinator(rpc.CoordinatorServicer):
         q: asyncio.Queue = asyncio.Queue()
         rec.queue = q  # a re-subscribe replaces the old stream
         open_r = self.sm.open_round()
-        if open_r and request.client_id in open_r.cohort and open_r.phase == Phase.COLLECTING:
-            q.put_nowait(self._round_start_event(open_r))  # a reconnecting client catches up
+        if open_r and request.client_id in open_r.cohort and open_r.phase in (Phase.KEYS, Phase.COLLECTING):
+            q.put_nowait(self._round_start_for(open_r, request.client_id))  # a reconnecting client catches up
         while True:
             ev = await q.get()
             if ev is None:
@@ -247,12 +249,16 @@ class Coordinator(rpc.CoordinatorServicer):
                 return ack(pb.REJECTED_LATE, "round closed or deadline passed")
             if req.client_id not in r.cohort:
                 return ack(pb.REJECTED_NOT_IN_COHORT)
+            if r.secagg:
+                gid = r.group_of(req.client_id)
+                if not req.masked or req.client_id not in (r.groups[gid]["key_holders"] or []):
+                    return ack(pb.REJECTED_NOT_IN_COHORT, "not a key holder of its SecAgg group")
             prev = r.accepted.get(req.client_id)
             if prev is not None:
                 if prev.update_hash == req.update_hash:
                     return ack(pb.DUPLICATE)
                 return ack(pb.REJECTED_CONFLICT, "different update already accepted this round")
-            expected_w = float(req.n_samples) if self.cfg["aggregation"]["weighting"] == "samples" else 1.0
+            expected_w = self._expected_weight(req.n_samples, r.secagg)
             if abs(req.weight - expected_w) > 1e-9:
                 return ack(pb.REJECTED_CONFLICT, f"weight {req.weight} != policy {expected_w}")
             try:
@@ -264,18 +270,21 @@ class Coordinator(rpc.CoordinatorServicer):
             self._failpoint("collecting", r.round_id)
             if track:
                 track.arrivals[req.client_id] = time.monotonic() - track.opened_at
-                if self.dcfg["early_close"] and len(r.accepted) == len(r.cohort):
+                if self.dcfg["early_close"] and len(r.accepted) == len(self._expected_inputs(r)):
                     track.all_in.set()
             return ack(pb.ACCEPTED)
 
-    async def AdvertiseKeys(self, request, context):  # noqa: N802
-        return pb.Ack(status=pb.STATUS_UNSPECIFIED, detail="secure aggregation not enabled")
+    def _expected_weight(self, n_samples: int, secagg: bool) -> float:
+        """The aggregation weight a client must report. Under SecAgg it is scaled to <= 1 so
+        that w * delta stays inside the fixed-point range of a masked group sum."""
+        w = float(n_samples) if self.cfg["aggregation"]["weighting"] == "samples" else 1.0
+        return w / float(self.cfg["secagg"]["weight_ref"]) if secagg else w
 
-    async def ShareKeys(self, request, context):  # noqa: N802
-        return pb.Ack(status=pb.STATUS_UNSPECIFIED, detail="secure aggregation not enabled")
-
-    async def Unmask(self, request, context):  # noqa: N802
-        return pb.Ack(status=pb.STATUS_UNSPECIFIED, detail="secure aggregation not enabled")
+    @staticmethod
+    def _expected_inputs(r: RoundState) -> set[str]:
+        if not r.secagg:
+            return set(r.cohort)
+        return {c for g in r.groups.values() for c in (g["key_holders"] or [])}
 
     async def GetStatus(self, request, context):  # noqa: N802
         r = self.sm.open_round()
@@ -365,25 +374,37 @@ class Coordinator(rpc.CoordinatorServicer):
         """Take over a round the previous leader left open (section 6, failover table)."""
         self._event("resume_round", round_id=r.round_id, phase=r.phase.value, accepted=len(r.accepted))
         log.info("resuming round %d in phase %s with %d accepted", r.round_id, r.phase, len(r.accepted))
+        self.track = RoundTrack(r.round_id, time.monotonic())
+        row = {"round_id": r.round_id, "cohort": len(r.cohort), "resumed": r.phase.value,
+               "leader": self.node_id, "term": self.rlog.term}
         if r.phase == Phase.COLLECTING:
-            self.track = RoundTrack(r.round_id, time.monotonic())
-            if len(r.accepted) == len(r.cohort):
+            if len(r.accepted) == len(self._expected_inputs(r)):
                 self.track.all_in.set()
-            self._send(r.cohort, self._round_start_event(r))  # tell rejoined clients about it
+            self._send_round_start(r)  # tell rejoined clients about it
             return await self._close_round(r, model, base_hash, T=0.0, allow_extension=False)
+        if r.phase == Phase.SURVIVORS:  # S and D are fixed: unmask exactly those sets
+            return await self._finish_secagg(r, model, base_hash, row)
         if r.phase == Phase.AGGREGATED:
-            self.track = RoundTrack(r.round_id, time.monotonic())
-            return await self._aggregate_and_commit(r, dict(r.accepted), model, base_hash,
-                                                    row={"round_id": r.round_id, "resumed": "aggregated"},
+            inputs = await self._secagg_unmask(r) if r.secagg else await self._plain_inputs(r.accepted)
+            return await self._aggregate_and_commit(r, inputs, model, base_hash, row,
                                                     expect_result=r.result_hash)
-        await self._propose(aborted=pb.Aborted(round_id=r.round_id, reason=f"takeover in {r.phase}"))
-        return model, base_hash
+        # KEYS: the shares the old leader relayed are gone with it. Nothing has been unmasked,
+        # so aborting is safe; the round reopens under a new id.
+        return await self._abort_round(r, f"takeover in {r.phase}", row, model, base_hash)
 
     # ================================================================== rounds
-    def _round_start_event(self, r) -> pb.CoordinatorEvent:
-        return pb.CoordinatorEvent(round_start=pb.RoundStart(
-            fence=self._fence(r.round_id), model_hash=r.base_model_hash, cohort=r.cohort,
-            deadline_unix_ms=r.deadline_unix_ms, config_hash=self.cfg_hash, secagg=False))
+    def _round_start_for(self, r: RoundState, cid: str) -> pb.CoordinatorEvent:
+        rs = pb.RoundStart(fence=self._fence(r.round_id), model_hash=r.base_model_hash, cohort=r.cohort,
+                           deadline_unix_ms=r.deadline_unix_ms, config_hash=self.cfg_hash, secagg=r.secagg)
+        if r.secagg:
+            gid = r.group_of(cid)
+            if gid is not None:
+                rs.secagg_params.CopyFrom(self._sa_params(r, gid))
+        return pb.CoordinatorEvent(round_start=rs)
+
+    def _send_round_start(self, r: RoundState) -> None:
+        for cid in r.cohort:
+            self._send([cid], self._round_start_for(r, cid))
 
     async def _wait_until(self, deadline_unix_ms: int, event: asyncio.Event) -> None:
         timeout = max(0.0, deadline_unix_ms / 1000 - time.time())
@@ -401,15 +422,59 @@ class Coordinator(rpc.CoordinatorServicer):
         cohort = self.selector.select(infos, size, rng(self.seed, "select", r_id))
 
         T = self.policy.deadline()
+        secagg = bool(cfg["secagg"]["enabled"])
+        groups = secagg_groups_for(cfg, cohort, self.seed, r_id) if secagg else []
         self._failpoint("before_open", r_id)
         self.track = RoundTrack(r_id, time.monotonic())
         await self._propose(open=pb.OpenRound(
             round_id=r_id, base_model_hash=base_hash, cohort=cohort,
-            deadline_unix_ms=int((time.time() + T) * 1000), config_hash=self.cfg_hash, secagg=False))
+            deadline_unix_ms=int((time.time() + T) * 1000), config_hash=self.cfg_hash, secagg=secagg,
+            groups=groups))
         r = self.sm.rounds[r_id]
         self._failpoint("after_open", r_id)
-        self._send(cohort, self._round_start_event(r))
+        if secagg:
+            self._sa_reset(r_id)
+        self._send_round_start(r)
+        if secagg and not await self._secagg_keys(r):
+            row = {"round_id": r_id, "cohort": len(cohort), "leader": self.node_id, "term": self.rlog.term}
+            return await self._abort_round(r, "no SecAgg group reached its threshold", row, model, base_hash)
         return await self._close_round(r, model, base_hash, T=T, allow_extension=True)
+
+    async def _abort_round(self, r: RoundState, reason: str, row: dict, model, base_hash):
+        await self._propose(aborted=pb.Aborted(round_id=r.round_id, reason=reason))
+        self._send(r.cohort, pb.CoordinatorEvent(round_aborted=pb.RoundAborted(
+            fence=self._fence(r.round_id), reason=reason)))
+        row.update(outcome="abort", abort_reason=reason, accepted=len(r.accepted))
+        self._log_row(row, self.track)
+        return model, base_hash
+
+    async def _plain_inputs(self, accepted) -> list[WeightedInput]:
+        inputs = []
+        for cid in sorted(accepted):
+            a = accepted[cid]
+            vec = bytes_to_vector(await asyncio.to_thread(self.blobs.get, a.update_hash))
+            inputs.append(WeightedInput(cid, vec, a.weight))
+        return inputs
+
+    async def _finish_secagg(self, r: RoundState, model, base_hash, row):
+        """Survivor sets are committed (or get committed now); unmask and aggregate."""
+        if r.phase == Phase.COLLECTING:
+            await self._secagg_survivors(r)
+        if r.phase != Phase.SURVIVORS:
+            reason = f"survivor sets not committed ({r.phase})"
+            return await self._abort_round(r, reason, row, model, base_hash)
+        contributing = sum(len(g["survivors"]) for g in r.groups.values()
+                           if len(g["survivors"]) >= g["threshold"])
+        if contributing < self.k:
+            return await self._abort_round(r, f"{contributing} survivors in viable groups < K={self.k}",
+                                           row, model, base_hash)
+        inputs = await self._secagg_unmask(r)
+        unmasked = sum(len(r.groups[int(i.source_id[1:])]["survivors"]) for i in inputs)
+        if unmasked < self.k:
+            return await self._abort_round(r, f"only {unmasked} inputs unmasked < K={self.k}",
+                                           row, model, base_hash)
+        row["contributing"] = unmasked
+        return await self._aggregate_and_commit(r, inputs, model, base_hash, row)
 
     async def _close_round(self, r: RoundState, model, base_hash, T: float, allow_extension: bool):
         track = self.track
@@ -433,25 +498,20 @@ class Coordinator(rpc.CoordinatorServicer):
                "deadline_s": T, "extended": extended, "round_time_s": time.monotonic() - track.opened_at,
                "leader": self.node_id, "term": self.rlog.term}
 
-        if len(accepted) < self.k or not phase_ok:
-            reason = f"{len(accepted)} < K={self.k}"
-            await self._propose(aborted=pb.Aborted(round_id=r.round_id, reason=reason))
-            self._send(r.cohort, pb.CoordinatorEvent(round_aborted=pb.RoundAborted(
-                fence=self._fence(r.round_id), reason="fewer than K accepted")))
-            row.update(outcome="abort")
-            self._log_row(row, track)
-            return model, base_hash
-        return await self._aggregate_and_commit(r, accepted, model, base_hash, row)
+        if not phase_ok:
+            return await self._abort_round(r, f"collection ended in phase {r.phase}", row, model, base_hash)
+        if r.secagg:
+            return await self._finish_secagg(r, model, base_hash, row)
+        if len(accepted) < self.k:
+            return await self._abort_round(r, f"{len(accepted)} < K={self.k}", row, model, base_hash)
+        row["contributing"] = len(accepted)
+        return await self._aggregate_and_commit(r, await self._plain_inputs(accepted), model, base_hash, row)
 
-    async def _aggregate_and_commit(self, r: RoundState, accepted, model, base_hash, row,
+    async def _aggregate_and_commit(self, r: RoundState, inputs: list[WeightedInput], model, base_hash, row,
                                     expect_result: str | None = None):
-        """Deterministic: sorted logged inputs, fixed-point sum. A leader that takes over an
+        """Deterministic: inputs in sorted order, fixed-point sum. A leader that takes over an
         AGGREGATED round recomputes and must reproduce the logged result hash exactly."""
-        inputs = []
-        for cid in sorted(accepted):
-            a = accepted[cid]
-            vec = bytes_to_vector(await asyncio.to_thread(self.blobs.get, a.update_hash))
-            inputs.append(WeightedInput(cid, vec, a.weight))
+        accepted = r.accepted
         ctx = RoundContext(r.round_id, self.seed, model, self.cfg, min_participants=self.k)
         agg = self.aggregator.aggregate(inputs, ctx)
         new_model = model + float(self.cfg["aggregation"]["server_lr"]) * agg
