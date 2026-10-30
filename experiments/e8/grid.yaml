@@ -1,0 +1,42 @@
+# E8: which defense survives which attack, at which malicious fraction?
+# 20 clients, all participate (K = 10), small CNN, 20 rounds, Dirichlet(0.5) label skew so
+# the clean-accuracy cost of each defense under non-IID data shows up too.
+#   python -m dfl.grid experiments/e8/grid.yaml
+base: ../spec_base.yaml
+name: e8
+seeds: [0]
+fixed:
+  clients.n: 20
+  round.min_participants: 10
+  rounds: 20
+  train.model: small_cnn
+  train.local_epochs: 1
+  split.kind: dirichlet
+  split.alpha: 0.5
+axes:
+  defense:
+    fedavg: {aggregation.aggregator: fedavg}
+    median: {aggregation.aggregator: median}
+    trimmed: {aggregation.aggregator: trimmed_mean, aggregation.params: {beta: 0.3}}
+    krum: {aggregation.aggregator: krum, aggregation.params: {f_frac: 0.3}}
+    multikrum: {aggregation.aggregator: multikrum, aggregation.params: {f_frac: 0.3, multi: 10}}
+    normclip: {aggregation.aggregator: normclip}
+    fltrust: {aggregation.aggregator: fltrust}
+  attack:
+    labelflip: {attack.name: label_flip}
+    signflip: {attack.name: sign_flip, attack.params: {scale: 4.0}}
+    backdoor: {attack.name: backdoor, attack.params: {boost: 3.0}}
+    alie: {attack.name: alie}
+    adaptive: {attack.name: adaptive}
+  frac:
+    f10: {attack.fraction: 0.1}
+    f20: {attack.fraction: 0.2}
+    f30: {attack.fraction: 0.3}
+extra:  # clean baselines: the accuracy each defense costs with no attacker at all
+  - {defense: fedavg, attack: none, frac: f0}
+  - {defense: median, attack: none, frac: f0}
+  - {defense: trimmed, attack: none, frac: f0}
+  - {defense: krum, attack: none, frac: f0}
+  - {defense: multikrum, attack: none, frac: f0}
+  - {defense: normclip, attack: none, frac: f0}
+  - {defense: fltrust, attack: none, frac: f0}

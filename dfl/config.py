@@ -53,6 +53,11 @@ DEFAULTS: dict[str, Any] = {
         "weighting": "samples",    # samples | uniform
         "server_lr": 1.0,
         "fixed_point_bits": 24,
+        "params": {},              # robust aggregators: beta, f, multi, bound
+        # Emulation: aggregate over random groups of this size, each reduced to its weighted
+        # sum first, exactly what grouped SecAgg hands the server (E6). 0: no grouping.
+        "group_size": 0,
+        "root_size": 100,          # FLTrust: clean server-side samples
     },
     # Emulation-only fault and timing model. Deployment mode injects real faults via chaos/.
     "sim": {
@@ -96,6 +101,8 @@ DEFAULTS: dict[str, Any] = {
         "keys_timeout_s": 10.0,      # per key round (advertise, share)
         "unmask_timeout_s": 10.0,
     },
+    # Byzantine clients (WS3, emulation). fraction of N is malicious, chosen once per run.
+    "attack": {"name": "none", "fraction": 0.0, "params": {}, "start_round": 0},
     # Deterministic fault injection. failpoints: [{round: 3, point: after_aggregated}, ...]
     "chaos": {"failpoints": []},
 }

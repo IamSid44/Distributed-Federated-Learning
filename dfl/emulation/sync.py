@@ -22,6 +22,7 @@ from dfl.data.datasets import TensorDataset, load_dataset
 from dfl.data.split import Split, client_id, split_for_run
 from dfl.interfaces import ClientInfo, RoundContext, Shard, WeightedInput
 from dfl.plugins.aggregators import build_aggregator
+from dfl.plugins.attacks import build_attack, stamp_trigger
 from dfl.plugins.selectors import SELECTORS
 from dfl.plugins.trainers.sgd import SGDTrainer
 
@@ -81,6 +82,46 @@ class Federation:
         self.committed = 0
         self.sim_clock = 0.0
         self.cum_bytes = 0
+        self._setup_adversary()
+
+    # ------------------------------------------------------------------ WS3 setup
+    def _setup_adversary(self) -> None:
+        cfg = self.cfg
+        n = len(self.clients)
+        ac = cfg["attack"]
+        n_mal = int(round(float(ac["fraction"]) * n))
+        picks = rng(self.seed, "malicious").choice(n, size=n_mal, replace=False) if n_mal else []
+        self.malicious = {client_id(int(i)) for i in picks}
+        self.attack = build_attack(ac, n, n_mal, self.ds.num_classes) if n_mal else None
+        self.attack_start = int(ac.get("start_round", 0))
+        # Backdoor success is measured on test images not already of the target class.
+        self.asr_x = None
+        if self.attack is not None and hasattr(self.attack, "target"):
+            keep = self.ds.y_test != self.attack.target
+            self.asr_x = stamp_trigger(self.ds.x_test[keep], self.attack.size, float(self.ds.x_train.max()))
+            self.attack.trigger_value = float(self.ds.x_train.max())
+        # FLTrust's small clean root dataset, held by the server.
+        self.root = None
+        if cfg["aggregation"]["aggregator"] == "fltrust":
+            size = int(cfg["aggregation"]["root_size"])
+            idx = rng(self.seed, "root").choice(len(self.ds.y_train), size=size, replace=False)
+            t = torch.as_tensor(np.sort(idx), device=self.device)
+            self.root = Shard("server", self.ds.x_train[t], self.ds.y_train[t])
+
+    def _group(self, inputs: list[WeightedInput], r: int) -> list[WeightedInput]:
+        """Reduce inputs to random group sums, as grouped SecAgg would (E6)."""
+        g = int(self.cfg["aggregation"]["group_size"])
+        if g <= 1:
+            return inputs
+        order = sorted(inputs, key=lambda i: i.source_id)
+        perm = rng(self.seed, "groups", r).permutation(len(order))
+        n_groups = max(1, len(order) // g)
+        out = []
+        for j in range(n_groups):
+            members = [order[p] for p in perm[j::n_groups]]
+            vec = torch.stack([m.weighted() for m in members]).sum(dim=0)
+            out.append(WeightedInput(f"g{j:03d}", vec, sum(m.weight for m in members), is_sum=True))
+        return out
 
     # ------------------------------------------------------------------ timing model
     def _client_time(self, c: EmuClient) -> float:
@@ -155,7 +196,11 @@ class Federation:
 
         weighting = cfg["aggregation"]["weighting"]
         inputs, losses = [], []
+        attacking = self.attack is not None and r >= self.attack_start
+        bad = [c for c in decision.accepted if attacking and c in self.malicious]
         for cid in decision.accepted:  # late and dropped clients' work is discarded, so skip it
+            if cid in bad:
+                continue
             c = self.by_id[cid]
             ctx = RoundContext(r, self.seed, self.global_model, cfg, client_id=cid,
                                n_samples=len(c.shard), min_participants=k)
@@ -163,17 +208,42 @@ class Federation:
             w = float(n_k) if weighting == "samples" else 1.0
             inputs.append(WeightedInput(cid, delta, w))
             losses.append(loss)
+        if bad:  # attackers go last: the colluding ones read the honest updates' statistics
+            honest = torch.stack([i.vector for i in inputs]) if inputs else None
+            stats = {} if honest is None else {
+                "benign_mean": honest.mean(dim=0), "benign_std": honest.std(dim=0, unbiased=False),
+                "benign_norm_median": float(honest.norm(dim=1).median())}
+            for cid in bad:
+                c = self.by_id[cid]
+                ctx = RoundContext(r, self.seed, self.global_model, cfg, client_id=cid,
+                                   n_samples=len(c.shard), min_participants=k, extra=dict(stats))
+                shard = self.attack.poison_shard(c.shard, ctx)
+                if self.attack.name == "alie":  # its update ignores local training
+                    delta, n_k, loss = torch.zeros_like(self.global_model), len(shard), float("nan")
+                else:
+                    delta, n_k, loss = self.trainer.train(self.global_model, shard, ctx)
+                delta = self.attack.corrupt(delta, shard, ctx)
+                w = float(n_k) if weighting == "samples" else 1.0
+                inputs.append(WeightedInput(cid, delta, w))
+        row["malicious"] = len(bad)
 
         agg_ctx = RoundContext(r, self.seed, self.global_model, cfg, min_participants=k)
-        agg = self.aggregator.aggregate(inputs, agg_ctx)
+        if self.root is not None:
+            sctx = RoundContext(r, self.seed, self.global_model, cfg, client_id="server",
+                                n_samples=len(self.root))
+            agg_ctx.extra["server_update"] = self.trainer.train(self.global_model, self.root, sctx)[0]
+        agg = self.aggregator.aggregate(self._group(inputs, r), agg_ctx)
         self.global_model = self.global_model + float(cfg["aggregation"]["server_lr"]) * agg
         self.committed += 1
         row["committed_round"] = self.committed
-        row["train_loss"] = float(np.mean(losses))
+        row["train_loss"] = float(np.mean(losses)) if losses else float("nan")
         row["model_sha256"] = tensor_hash(self.global_model)
         if self.committed % int(cfg["eval"]["every"]) == 0 or self.committed == int(cfg["rounds"]):
             m = self.trainer.evaluate(self.global_model, self.ds.x_test, self.ds.y_test)
             row["test_loss"], row["test_acc"] = m["loss"], m["accuracy"]
+            if self.asr_x is not None:  # attack success rate: triggered inputs sent to the target
+                target = torch.full((len(self.asr_x),), self.attack.target, device=self.device)
+                row["asr"] = self.trainer.evaluate(self.global_model, self.asr_x, target)["accuracy"]
         return row
 
     def run(self, log=None, max_attempts_factor: int = 4) -> torch.Tensor:
