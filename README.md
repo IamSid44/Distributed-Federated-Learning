@@ -9,7 +9,7 @@ secure aggregation, differential privacy and Byzantine robustness, built from sc
 ```powershell
 python -m venv .venv
 .\.venv\Scripts\python -m pip install torch torchvision --index-url https://download.pytorch.org/whl/cu124
-.\.venv\Scripts\python -m pip install -e ".[dev,privacy,fedlora]"
+.\.venv\Scripts\python -m pip install -e ".[dev,privacy,fedlora,dashboard]"
 .\.venv\Scripts\python scripts\gen_proto.py
 ```
 
@@ -47,6 +47,25 @@ python -m dfl.deploy.local --config experiments/e10/deploy.yaml --replicas 3
 # post-run safety checkers C1 to C10 on deployed runs
 python -m dfl.checkers.post runs/<run_dir> ...
 
+# chaos engine: a deployment under a YAML scenario of faults keyed on round and phase
+# (per-link delay/bandwidth/partition through a fault proxy, process kills, Byzantine switches)
+python -m dfl.chaos.engine experiments/chaos/mixed.yaml
+
+# live dashboard (follows the newest deployed run): http://127.0.0.1:8050
+python -m dfl.dashboard
+
+# the five-act live demo (prepare once; each act is idempotent)
+python -m dfl.demo prepare
+python -m dfl.demo act1        # act2 ... act5
+
+# gossip learning with SWIM membership (E14), async FedBuff deployed (E11)
+python -m dfl.gossip.run --config experiments/e14/base.yaml gossip.topology=ring
+python -m dfl.deploy.experiments e11
+
+# three machines with Docker and tc netem (Linux): see deploy/docker/compose.yaml
+python -m dfl.deploy.multi --hosts IP_A IP_B IP_C --config experiments/e1/iid.yaml --name lab_e1
+make up MACHINE=a              # b and c on the other machines
+
 # Raft torture harness (randomized partitions, drops, crashes) and the SecAgg cost benchmark
 python -m dfl.raft.sim --seeds 10000 --workers 8
 python -m dfl.secagg.bench
@@ -76,7 +95,12 @@ the final model hash. Plots are produced only by `analysis/*.py`.
 | `dfl/privacy/` | RDP accounting (Opacus), membership inference, gradient inversion |
 | `dfl/fedlora/` | LoRA layer, naive / FFA-LoRA / FLoRA / full fine-tune, text domains |
 | `dfl/unlearning.py` | Exact rollback vs FedEraser vs retraining |
-| `dfl/checkers/` | Post-run safety checkers C1 to C10 |
+| `dfl/checkers/` | Safety checkers C1 to C10 (post-run, and live in the dashboard) |
+| `dfl/chaos/` | Chaos engine, per-link fault proxy, `tc netem` helper for Docker |
+| `dfl/dashboard/` | Live dashboard (FastAPI + WebSocket, no external assets) |
+| `dfl/gossip/` | D-PSGD over ring / torus / random-regular graphs, SWIM failure detector |
+| `dfl/demo.py` | The five demo acts |
+| `deploy/docker/` | Dockerfile and three-machine compose file |
 | `dfl/baselines/` | Centralized baseline |
 | `dfl/coordinator/` | Round state machine (the replicated state), log interface, gRPC coordinator, SecAgg leader logic |
 | `dfl/raft/` | Raft core (pure), torture harness, durable storage, gRPC node |
@@ -85,6 +109,6 @@ the final model hash. Plots are produced only by `analysis/*.py`.
 | `dfl/crypto/`, `dfl/secagg/` | Shamir sharing and primitive wrappers; the Bonawitz protocol and its benchmark |
 | `dfl/deploy/` | Local launcher for the multi-process deployment, E0 and E5 drivers |
 | `dfl/workloads.py` | What deployed clients train (vision or FedLoRA) |
-| `experiments/` | YAML configs and grids per experiment (E0 to E12) |
+| `experiments/` | YAML configs and grids per experiment (E0 to E12 from the plan; E13 compression and E14 gossip added), chaos scenarios, demo acts |
 | `figures/` | Committed result figures and summary tables |
 | `analysis/` | Plot scripts, one per figure |
