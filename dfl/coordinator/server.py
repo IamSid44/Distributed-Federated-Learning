@@ -528,6 +528,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             self._failpoint("after_aggregated", r.round_id)
         await self._propose(committed=pb.Committed(round_id=r.round_id, model_hash=model_hash,
                                                    accepted_count=len(accepted)))
+        self._event("round_committed", round_id=r.round_id)  # E5 recovery time is measured to this
         self._failpoint("after_committed", r.round_id)
         track = self.track
         self._send(r.cohort, pb.CoordinatorEvent(round_committed=pb.RoundCommitted(

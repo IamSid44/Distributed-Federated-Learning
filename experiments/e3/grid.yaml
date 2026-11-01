@@ -1,0 +1,17 @@
+# E3: how do local epochs trade computation for communication? N = 5, K = 3.
+# Reported: rounds and bytes until a target accuracy, for E local epochs per round.
+#   python -m dfl.grid experiments/e3/grid.yaml
+base: ../spec_base.yaml
+name: e3
+seeds: [0, 1, 2]
+fixed:
+  rounds: 15
+axes:
+  split:
+    iid: {split.kind: iid}
+    2class: {split.kind: pathological, split.classes_per_client: 2}
+  epochs:
+    e1: {train.local_epochs: 1}
+    e2: {train.local_epochs: 2}
+    e5: {train.local_epochs: 5}
+    e10: {train.local_epochs: 10}

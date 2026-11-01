@@ -44,6 +44,9 @@ def main(argv: list[str] | None = None) -> str:
     fed.run(log)
     final = fed.trainer.evaluate(fed.global_model, fed.ds.x_test, fed.ds.y_test)
     from dfl.common.hashing import tensor_hash
+    from dfl.common.serialize import vector_to_bytes
+
+    (run.dir / "final_model.safetensors").write_bytes(vector_to_bytes(fed.global_model))  # for E0
 
     # diverged: an update blew the model up (non-finite or out of fixed-point range) and the run
     # stopped there; the reported model is the last finite one.

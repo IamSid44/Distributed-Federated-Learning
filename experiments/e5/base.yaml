@@ -1,0 +1,11 @@
+# E5 base: 3 Raft replicas, 2 blob nodes, 5 clients, 4 rounds; the failpoint fires in round 1.
+# Small model and one local epoch keep each run near a minute; the claim under test is about
+# the control plane, not accuracy.
+base: ../spec_base.yaml
+name: e5
+rounds: 4
+train:
+  model: small_cnn
+  local_epochs: 1
+round:
+  deadline: {policy: fixed, fixed_s: 20.0}

@@ -1,0 +1,19 @@
+# E2: does sample weighting help, and does FedProx help, under skew? N = 5, K = 3, E = 2.
+# quantity: IID labels, very unequal client sizes (Dirichlet 0.5 over sizes): where weighting
+#           matters. dir0.1 and 2class: label skew, where client drift is what FedProx targets.
+#   python -m dfl.grid experiments/e2/grid.yaml
+base: ../spec_base.yaml
+name: e2
+seeds: [0, 1, 2]
+fixed:
+  rounds: 30
+axes:
+  split:
+    quantity: {split.kind: quantity, split.beta: 0.5}
+    dir0.1: {split.kind: dirichlet, split.alpha: 0.1}
+    2class: {split.kind: pathological, split.classes_per_client: 2}
+  variant:
+    weighted: {aggregation.weighting: samples}
+    unweighted: {aggregation.weighting: uniform}
+    prox0.01: {aggregation.weighting: samples, train.prox_mu: 0.01}
+    prox0.1: {aggregation.weighting: samples, train.prox_mu: 0.1}

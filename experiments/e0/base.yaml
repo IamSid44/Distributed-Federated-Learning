@@ -1,0 +1,9 @@
+# E0: emulation vs deployment, same config and seed. The spec model and split, 20 rounds.
+# A generous fixed deadline so no client is late in either mode; then both modes accept the
+# same clients every round and should produce the same model.
+base: ../spec_base.yaml
+name: e0
+rounds: 20
+split: {kind: iid}
+round:
+  deadline: {policy: fixed, fixed_s: 120.0}
