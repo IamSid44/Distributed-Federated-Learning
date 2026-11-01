@@ -64,40 +64,53 @@ class LoRASpec(Trainer):
         return {"loss": float("nan"), "accuracy": float("nan")}
 
 
+def _train_in_child(cfg: dict, seed: int, device: str, model_state, shard, ctx):
+    """Runs in a fresh process: load the base model, train once, return the delta."""
+    from dfl.common.seeds import set_global_determinism
+    from dfl.fedlora.lora import LoRATrainer
+
+    set_global_determinism(seed)
+    torch.use_deterministic_algorithms(True, warn_only=True)
+    return LoRATrainer(cfg, device, seed).train(model_state, shard, ctx)
+
+
 class _OffloadedLoRATrainer:
-    """LoRATrainer whose model lives in CPU RAM and visits the GPU under a cross-process lock."""
+    """LoRATrainer that exists only while it trains. Under a cross-process GPU lock, each round
+    runs in a short-lived child process that loads the base model, trains and exits, so an idle
+    client holds no GPU memory at all (not even a CUDA context, about 0.75 GB each on Windows) and
+    no copy of the LLM in RAM. Costs a process start and a model load per round; the base weights
+    are read-only and A is re-derived from the seed, so it is the same computation."""
 
     def __init__(self, cfg: dict, seed: int, lock_path: Path):
-        from dfl.fedlora.lora import LoRATrainer
-
-        self.inner = LoRATrainer(cfg, "cpu", seed)
+        self.cfg = cfg
+        self.seed = seed
         self.lock_path = lock_path
-        self.cuda = torch.cuda.is_available()
+        self.device = "cuda" if torch.cuda.is_available() else "cpu"
+        self.lock_wait_s = 0.0
 
     def train(self, model_state, shard, ctx):
+        import multiprocessing as mp
+        import time
+        from concurrent.futures import ProcessPoolExecutor
+
         from dfl.common.gpulock import gpu_lock
 
-        if not self.cuda:
-            return self.inner.train(model_state, shard, ctx)
+        t0 = time.monotonic()
         with gpu_lock(self.lock_path):
-            self.inner.model.to("cuda")
-            self.inner.device = torch.device("cuda")
-            try:
-                return self.inner.train(model_state, shard, ctx)
-            finally:
-                self.inner.model.to("cpu")
-                self.inner.device = torch.device("cpu")
-                torch.cuda.empty_cache()
+            self.lock_wait_s = time.monotonic() - t0
+            with ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn")) as pool:
+                return pool.submit(_train_in_child, self.cfg, self.seed, self.device, model_state.cpu(),
+                                   shard, ctx).result()
 
     def init_model(self, seed):
-        return self.inner.init_model(seed)
+        raise NotImplementedError("clients receive the model from the coordinator")
 
     def evaluate(self, model_state, x, y=None):
-        return self.inner.evaluate(model_state, x, y)
+        raise NotImplementedError("adapters are evaluated offline")
 
 
 def client_workload(cfg: dict, index: int, device: str):
-    """(trainer, shard) for client `index`."""
+    """(trainer, shard, device for received models) for client `index`."""
     if is_fedlora(cfg):
         from dfl.fedlora.data import load_domain
 
@@ -107,13 +120,13 @@ def client_workload(cfg: dict, index: int, device: str):
         d = load_domain(fl["model"], domain, int(fl["seq_len"]), int(fl["n_train"]), int(fl["n_test"]))
         shard = Shard(client_id(index), d["train"], torch.zeros(len(d["train"])))
         lock = Path(cfg["deploy"]["state_dir"]) / "gpu.lock"
-        return _OffloadedLoRATrainer(fl, int(cfg["seed"]), lock), shard
+        return _OffloadedLoRATrainer(fl, int(cfg["seed"]), lock), shard, "cpu"  # no CUDA outside the lock
     from dfl.data.shards import load_shard
     from dfl.plugins.trainers.sgd import SGDTrainer
 
     d = load_shard(cfg, index)  # this client's data only
     shard = Shard(client_id(index), d["x"].to(device), d["y"].to(device))
-    return SGDTrainer(cfg["train"], int(d["x"].shape[1]), int(d["num_classes"]), device), shard
+    return SGDTrainer(cfg["train"], int(d["x"].shape[1]), int(d["num_classes"]), device), shard, device
 
 
 def server_workload(cfg: dict):

@@ -61,8 +61,7 @@ class ClientNode:
         dev = self.dcfg["client_device"]
         if dev == "auto":
             dev = "cuda" if torch.cuda.is_available() else "cpu"
-        self.device = dev
-        self.trainer, self.shard = client_workload(cfg, index, dev)  # this client's data only
+        self.trainer, self.shard, self.device = client_workload(cfg, index, dev)  # this client's data only
 
         sim = cfg["sim"]
         self.slowdown = float({int(k): v for k, v in (sim.get("slowdown") or {}).items()}.get(index, 1.0))
@@ -282,7 +281,9 @@ class ClientNode:
         self._event(kind="round", round_id=r, status=status, update_hash=update_hash, n=n_k,
                     loss=loss, train_s=train_s, total_s=time.monotonic() - t0, replicas=replicas,
                     bytes_down=len(model_bytes), bytes_up=len(data))
-        log.info("%s round %d: %s (train %.1fs, loss %.4f)", self.cid, r, status, train_s, loss)
+        wait = getattr(self.trainer, "lock_wait_s", 0.0)  # FedLoRA: time queued for the shared GPU
+        log.info("%s round %d: %s (train %.1fs incl. %.1fs GPU wait, loss %.4f)", self.cid, r, status, train_s,
+                 wait, loss)
 
     # ------------------------------------------------------------------ secure aggregation
     async def _sa_begin(self, rs: pb.RoundStart) -> None:
