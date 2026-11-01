@@ -2,6 +2,7 @@
 #   python -m dfl.grid experiments/e10/grid.yaml
 base: base.yaml
 runner: dfl.fedlora.run
+isolate: true   # a fresh process per run: a 0.5B model's GPU memory is always released
 name: e10
 seeds: [0, 1]
 axes:

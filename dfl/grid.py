@@ -5,6 +5,7 @@
 Grid file:
     base: ../spec_base.yaml          # config the grid starts from
     runner: dfl.emulation.run        # optional: any module whose main(argv) takes --config and overrides
+    isolate: false                   # true: each run in a fresh process (large models: memory is freed)
     name: e8                         # run names become e8_<axis values>
     seeds: [0]
     fixed: {clients.n: 20, ...}      # dotted overrides applied to every run
@@ -96,8 +97,15 @@ def main(argv: list[str] | None = None) -> None:
         if a.dry_run:
             print("   ", " ".join(ov))
             continue
+        argv = ["--config", base, "--quiet", f"name={name}", f"seed={seed}", *ov]
         try:
-            runner.main(["--config", base, "--quiet", f"name={name}", f"seed={seed}", *ov])
+            if grid.get("isolate"):
+                import subprocess
+
+                mod = grid.get("runner", "dfl.emulation.run")
+                subprocess.run([sys.executable, "-u", "-m", mod, *argv], check=True)
+            else:
+                runner.main(argv)
         except Exception:  # one broken run must not take the rest of the grid down
             import traceback
 

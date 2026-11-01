@@ -324,9 +324,28 @@ the remaining rounds without it. Because all randomness is keyed by (seed, clien
 replays stored updates with calibrated directions at a sixth of the cost and forgets just as well
 here, at a 0.07-point accuracy cost.
 
-**E13: compression (WS7)** and **E14: gossip learning with SWIM membership (WS6)**: [pending:
-uplink bytes vs accuracy Pareto front; consensus distance vs spectral gap and the effect of
-failure detection under node crashes; `figures/e13_compression.png`, `figures/e14_gossip.png`.]
+**E13: uplink compression (WS7)** (![](../figures/e13_compression.png)). The McMahan CNN, 10
+clients, 5 per round, Dirichlet(0.5), 30 rounds, 3 seeds:
+
+| uplink | MB per round | compression | final accuracy |
+|---|---|---|---|
+| float32 | 33.3 | 1× | 99.16% |
+| 8-bit | 8.3 | 4× | 99.15% |
+| QSGD, 16 levels | 6.2 | 5.3× | 99.11% |
+| QSGD, 4 levels | 4.2 | 8× | 98.95% |
+| top-10% + error feedback | 6.7 | 5× | 99.16% |
+| top-1% + error feedback | 0.67 | 50× | 99.05% |
+| top-1%, no error feedback | 0.67 | 50× | 98.96% |
+| top-0.1% + error feedback | 0.067 | 500× | 98.65% |
+
+Sparsification with error feedback dominates the Pareto front: top-10% loses nothing at 5×, and
+top-1% gives up 0.1 points for 50×. Error feedback is worth 0.1 points at 1% density, since without
+it the 99% of each update left behind is lost for good rather than delayed. These compressors are
+plain mode only: top-k and QSGD break the dense fixed-point vectors SecAgg masks, and the
+configuration validator rejects the combination.
+
+**E14: gossip learning with SWIM membership (WS6)**: [pending: consensus distance vs spectral gap
+and the effect of failure detection under node crashes; `figures/e14_gossip.png`.]
 
 ## 10. Limitations and threats to validity
 
