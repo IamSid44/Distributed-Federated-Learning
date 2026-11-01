@@ -42,15 +42,13 @@ from dfl.coordinator.log import LocalLog, NotLeader, ReplicatedLog
 from dfl.coordinator.secagg_leader import SecAggLeaderMixin, secagg_groups_for
 from dfl.coordinator.state import Phase, RoundState
 from dfl.core.round_policy import DeadlinePolicy, cohort_size
-from dfl.data.datasets import load_dataset
-from dfl.data.split import split_for_run
 from dfl.interfaces import ClientInfo, RoundContext, WeightedInput
 from dfl.plugins.aggregators import build_aggregator
 from dfl.plugins.selectors import SELECTORS
-from dfl.plugins.trainers.sgd import SGDTrainer
 from dfl.proto import fl_pb2 as pb
 from dfl.proto import fl_pb2_grpc as rpc
 from dfl.runs import Run
+from dfl.workloads import server_workload
 
 log = logging.getLogger("dfl.coord")
 GRPC_OPTIONS = [("grpc.max_send_message_length", 64 << 20), ("grpc.max_receive_message_length", 64 << 20)]
@@ -109,10 +107,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         self.attempts = 0
 
         set_global_determinism(self.seed)
-        self.ds = load_dataset(cfg["dataset"]["name"])
-        self.split_digest = split_for_run(cfg, self.ds.y_train.numpy()).digest()
-        self.trainer = SGDTrainer(cfg["train"], self.ds.input_shape[0], self.ds.num_classes,
-                                  self.dcfg["coordinator_device"])
+        self.trainer, self.x_test, self.y_test, self.split_digest = server_workload(cfg)
 
     # ================================================================== helpers
     @property
@@ -539,7 +534,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
                    model_sha256=tensor_hash(new_model), model_blob=model_hash, result_blob=result_hash)
         every = int(self.cfg["eval"]["every"])
         if self.sm.committed_rounds % every == 0 or self.sm.committed_rounds == self.target:
-            m = await asyncio.to_thread(self.trainer.evaluate, new_model, self.ds.x_test, self.ds.y_test)
+            m = await asyncio.to_thread(self.trainer.evaluate, new_model, self.x_test, self.y_test)
             row.update(test_loss=m["loss"], test_acc=m["accuracy"])
         self._log_row(row, track)
         return new_model, model_hash
@@ -559,7 +554,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             committed_rounds=self.sm.committed_rounds))
         self._send(list(self.clients), done)
         model = bytes_to_vector(await asyncio.to_thread(self.blobs.get, self.sm.model_hash))
-        final = self.trainer.evaluate(model, self.ds.x_test, self.ds.y_test)
+        final = self.trainer.evaluate(model, self.x_test, self.y_test)
         self.run.meta.update(mode="deployment", split_sha256=self.split_digest,
                              n_params=int(model.numel()))
         self.run.finish(final_test_acc=final["accuracy"], final_test_loss=final["loss"],

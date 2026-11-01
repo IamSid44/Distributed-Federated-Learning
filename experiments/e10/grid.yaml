@@ -1,0 +1,24 @@
+# E10: naive LoRA vs FFA-LoRA vs FLoRA vs full fine-tune (and local-only), rank 4 / 8 / 16.
+#   python -m dfl.grid experiments/e10/grid.yaml
+base: base.yaml
+runner: dfl.fedlora.run
+name: e10
+seeds: [0, 1]
+axes:
+  method:
+    naive: {fedlora.method: naive}
+    ffa: {fedlora.method: ffa}
+    flora: {fedlora.method: flora}
+    full: {fedlora.method: full}
+    local: {fedlora.method: local}
+  rank:
+    r8: {fedlora.r: 8, fedlora.alpha: 16}
+extra_axes:
+  rank:
+    r4: {fedlora.r: 4, fedlora.alpha: 8}
+    r16: {fedlora.r: 16, fedlora.alpha: 32}
+extra:
+  - {method: naive, rank: r4}
+  - {method: naive, rank: r16}
+  - {method: ffa, rank: r4}
+  - {method: ffa, rank: r16}

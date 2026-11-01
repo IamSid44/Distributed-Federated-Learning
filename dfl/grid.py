@@ -4,6 +4,7 @@
 
 Grid file:
     base: ../spec_base.yaml          # config the grid starts from
+    runner: dfl.emulation.run        # optional: any module whose main(argv) takes --config and overrides
     name: e8                         # run names become e8_<axis values>
     seeds: [0]
     fixed: {clients.n: 20, ...}      # dotted overrides applied to every run
@@ -23,6 +24,7 @@ interrupted grid resumes where it stopped.
 from __future__ import annotations
 
 import argparse
+import importlib
 import itertools
 import json
 import sys
@@ -85,6 +87,7 @@ def main(argv: list[str] | None = None) -> None:
     base = str((path.parent / grid["base"]).resolve())
     runs = expand(grid)
     seeds = grid.get("seeds", [0])
+    runner = importlib.import_module(grid["runner"]) if grid.get("runner") else emu_run
     todo = [(n, ov, s) for n, ov, in runs for s in seeds if not finished(n, s)]
     print(f"{len(runs) * len(seeds)} runs in grid, {len(todo)} still to do", flush=True)
     failures = []
@@ -94,7 +97,7 @@ def main(argv: list[str] | None = None) -> None:
             print("   ", " ".join(ov))
             continue
         try:
-            emu_run.main(["--config", base, "--quiet", f"name={name}", f"seed={seed}", *ov])
+            runner.main(["--config", base, "--quiet", f"name={name}", f"seed={seed}", *ov])
         except Exception:  # one broken run must not take the rest of the grid down
             import traceback
 

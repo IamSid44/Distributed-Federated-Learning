@@ -1,0 +1,19 @@
+# E10: can we federate an LLM cheaply? Qwen2.5-0.5B-Instruct, 6 clients, one text domain each.
+#   python -m dfl.fedlora.run --config experiments/e10/base.yaml fedlora.method=ffa
+name: e10
+seed: 0
+rounds: 20
+fedlora:
+  model: Qwen/Qwen2.5-0.5B-Instruct
+  domains: [math, code, medical, encyclopedia, dialogue, news]
+  seq_len: 256
+  n_train: 640
+  n_test: 64
+  method: ffa          # naive | ffa | flora | full | local
+  r: 8
+  alpha: 16           # scale alpha / r = 2
+  lr: 5.0e-4          # AdamW on the adapter
+  full_lr: 1.0e-3     # plain SGD for the full fine-tune (no optimizer state: it has to fit in 8 GB)
+  local_steps: 10
+  batch_size: 4
+  eval_every: 5

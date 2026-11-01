@@ -35,13 +35,12 @@ from dfl.blobstore.pool import BlobPool
 from dfl.common.seeds import rng, set_global_determinism
 from dfl.common.serialize import bytes_to_vector, vector_to_bytes
 from dfl.config import config_hash, load_config
-from dfl.data.shards import load_shard
 from dfl.data.split import client_id
-from dfl.interfaces import RoundContext, Shard
-from dfl.plugins.trainers.sgd import SGDTrainer
+from dfl.interfaces import RoundContext
 from dfl.proto import fl_pb2 as pb
 from dfl.proto import fl_pb2_grpc as rpc
 from dfl.secagg.protocol import RevealRefused, RevealStore, SecAggAbort, SecAggClient, quantize
+from dfl.workloads import client_workload
 
 log = logging.getLogger("dfl.client")
 RETRYABLE = {grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED}
@@ -59,13 +58,11 @@ class ClientNode:
         n = int(cfg["clients"]["n"])
         torch.set_num_threads(max(1, (os.cpu_count() or 2) // (n + 1)))
 
-        d = load_shard(cfg, index)  # this client's data only
         dev = self.dcfg["client_device"]
         if dev == "auto":
             dev = "cuda" if torch.cuda.is_available() else "cpu"
         self.device = dev
-        self.shard = Shard(self.cid, d["x"].to(dev), d["y"].to(dev))
-        self.trainer = SGDTrainer(cfg["train"], int(d["x"].shape[1]), int(d["num_classes"]), dev)
+        self.trainer, self.shard = client_workload(cfg, index, dev)  # this client's data only
 
         sim = cfg["sim"]
         self.slowdown = float({int(k): v for k, v in (sim.get("slowdown") or {}).items()}.get(index, 1.0))

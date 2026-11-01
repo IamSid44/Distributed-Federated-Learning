@@ -22,7 +22,9 @@ from pathlib import Path
 
 from dfl.config import config_hash, load_config
 from dfl.data.shards import write_shards
+from dfl.fedlora.data import load_domain
 from dfl.runs import RUNS_ROOT
+from dfl.workloads import is_fedlora
 
 
 def free_port() -> int:
@@ -57,7 +59,12 @@ def main(argv: list[str] | None = None) -> int:
         overrides.append(f"deploy.coordinator=127.0.0.1:{free_port()}")
     cfg = load_config(a.config, overrides)
     run_dir = RUNS_ROOT / f"{stamp}_{cfg['name']}_{config_hash(cfg)[:8]}"
-    print(f"shards: {write_shards(cfg)}", flush=True)
+    if is_fedlora(cfg):  # clients read their text domain from the cache dfl.fedlora.data builds
+        fl = cfg["fedlora"]
+        for d in fl["domains"][: int(cfg["clients"]["n"])]:
+            load_domain(fl["model"], d, int(fl["seq_len"]), int(fl["n_train"]), int(fl["n_test"]))
+    else:
+        print(f"shards: {write_shards(cfg)}", flush=True)
 
     py = sys.executable
     procs: dict[str, subprocess.Popen] = {}

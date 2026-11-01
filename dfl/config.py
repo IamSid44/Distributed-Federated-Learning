@@ -16,6 +16,7 @@ from dfl.common.hashing import json_hash
 
 DEFAULTS: dict[str, Any] = {
     "name": "run",
+    "workload": "vision",          # vision | fedlora (E10, see dfl.workloads)
     "seed": 0,
     "device": "cuda",
     "rounds": 50,

@@ -1,0 +1,21 @@
+# E10 "done when": 20 federated FFA-LoRA rounds end to end through the Raft control plane and the
+# blob store. 4 client processes (one text domain each) share the 8 GB GPU by taking turns under a
+# file lock and park the model in CPU RAM in between; the coordinators never load the LLM.
+#   python -m dfl.deploy.local --config experiments/e10/deploy.yaml --replicas 3
+# The same config in emulation, for the bit-for-bit comparison:
+#   python -m dfl.fedlora.run --config experiments/e10/deploy.yaml
+base: base.yaml
+name: e10dep
+workload: fedlora
+clients: {n: 4}
+rounds: 20
+round:
+  min_participants: 4
+  deadline: {policy: fixed, fixed_s: 900.0}
+eval: {every: 1000}            # adapters are evaluated offline from the blob store (analysis/e10.py)
+fedlora:
+  method: ffa
+  domains: [math, code, medical, news]
+deploy:
+  start_timeout_s: 600.0
+  rpc_timeout_s: 60.0
