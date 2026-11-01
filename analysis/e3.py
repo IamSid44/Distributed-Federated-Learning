@@ -22,7 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import FIGS, RUNS  # noqa: E402
 
 CENTRALIZED = 0.9930  # E1 centralized mean; 95% of it is the methodology's target
-TARGETS = {"95% of central": 0.95 * CENTRALIZED, "98%": 0.98, "99%": 0.99}
+TARGETS = {"95% of central": 0.95 * CENTRALIZED, "97%": 0.97, "98%": 0.98, "99%": 0.99}
 
 
 def main() -> None:

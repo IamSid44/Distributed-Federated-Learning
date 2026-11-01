@@ -35,6 +35,8 @@ def main() -> None:
         if not (d / "meta.json").exists():
             continue
         name = yaml.safe_load((d / "config.yaml").read_text())["name"].removesuffix("_deploy")
+        if not name.startswith("e5_"):  # e3 runs with E=5 match the glob too
+            continue
         _, mode, *phase, trial = name.split("_")
         phase = "_".join(phase)
         meta = json.loads((d / "meta.json").read_text())

@@ -26,6 +26,8 @@ def main() -> None:
         if not (d / "meta.json").exists():
             continue
         cfg = yaml.safe_load((d / "config.yaml").read_text())
+        if not cfg["name"].startswith("e2_"):  # e3 runs with E=2 match the glob too
+            continue
         _, split, variant = cfg["name"].split("_")
         meta = json.loads((d / "meta.json").read_text())
         m = pd.read_json(d / "metrics.jsonl", lines=True).dropna(subset=["test_acc"])
