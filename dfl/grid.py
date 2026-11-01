@@ -12,6 +12,8 @@ Grid file:
       defense: {fedavg: {aggregation.aggregator: fedavg}, median: {...}}
     extra:                           # single runs added to the product (e.g. no-attack baselines)
       - {split: iid, defense: fedavg, attack: none}
+    extra_axes:                      # axis values used only by `extra` runs
+      defense: {none: {aggregation.aggregator: fedavg}}
 
 An axis value maps to a dict of dotted overrides; a value of `null` means "no overrides".
 A run is skipped when runs/ already holds a finished run with the same name and seed, so an
@@ -68,7 +70,7 @@ def expand(grid: dict) -> list[tuple[str, list[str]]]:
         name = "_".join([grid["name"], *[str(combo[a]) for a in names]])
         ov = overrides_of(grid.get("fixed"))
         for a in names:
-            ov += overrides_of(axes[a].get(combo[a]))
+            ov += overrides_of(axes[a].get(combo[a], grid.get("extra_axes", {}).get(a, {}).get(combo[a])))
         out.append((name, ov))
     return out
 

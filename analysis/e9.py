@@ -1,0 +1,128 @@
+"""E9: what does privacy cost in accuracy, and what does it buy?
+
+    python analysis/e9.py   ->  figures/e9_accuracy_vs_epsilon.png, figures/e9_summary.csv,
+                                figures/e9_inversion.png, figures/e9_inversion.csv
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import yaml
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from common import FIGS, RUNS  # noqa: E402
+
+COHORTS = ["c20", "c100", "c500"]
+
+
+def grid_runs() -> pd.DataFrame:
+    rows = []
+    for d in RUNS.glob("*_e9_*"):
+        if not (d / "meta.json").exists():
+            continue
+        cfg = yaml.safe_load((d / "config.yaml").read_text())
+        if not cfg["name"].startswith("e9_"):
+            continue
+        _, cohort, mode, sigma = cfg["name"].split("_")
+        meta = json.loads((d / "meta.json").read_text())
+        m = pd.read_json(d / "metrics.jsonl", lines=True)
+        rows.append({"cohort": cohort, "mode": mode, "sigma": float(sigma[1:]), "seed": cfg["seed"],
+                     "acc": meta["final_test_acc"], "epsilon": meta.get("epsilon", np.inf),
+                     "mia_sample": meta.get("mia_auc_sample"), "mia_client": meta.get("mia_auc_client"),
+                     "clipped_frac": m["clipped_frac"].mean() if "clipped_frac" in m else np.nan,
+                     "saturated": int(m["saturated"].sum()) if "saturated" in m else 0,
+                     "diverged": meta.get("diverged", False), "run_id": meta["run_id"]})
+    return pd.DataFrame(rows)
+
+
+def accuracy_vs_epsilon(df: pd.DataFrame) -> None:
+    summary = df.groupby(["cohort", "mode", "sigma"]).agg(
+        epsilon=("epsilon", "mean"), acc=("acc", "mean"), acc_std=("acc", "std"), acc_min=("acc", "min"),
+        mia_sample=("mia_sample", "mean"), mia_client=("mia_client", "mean"),
+        clipped_frac=("clipped_frac", "mean"), saturated=("saturated", "sum"), seeds=("seed", "count")
+    ).reset_index()
+    summary["order"] = summary["cohort"].map({c: i for i, c in enumerate(COHORTS)})
+    summary = summary.sort_values(["order", "mode", "sigma"]).drop(columns="order")
+    summary.to_csv(FIGS / "e9_summary.csv", index=False)
+    print(summary.round(4).to_string(index=False))
+
+    fig, axes = plt.subplots(1, len(COHORTS), figsize=(15, 4.2), sharey=True)
+    for ax, cohort in zip(axes, COHORTS, strict=True):
+        sub = summary[summary.cohort == cohort]
+        for mode, style in (("central", "o-"), ("distributed", "s--")):
+            s = sub[sub["mode"] == mode].sort_values("epsilon")
+            ax.errorbar(s.epsilon, s.acc, yerr=s.acc_std.fillna(0), fmt=style, capsize=3, label=f"{mode} DP")
+            for e, a, sg in zip(s.epsilon, s.acc, s.sigma, strict=True):
+                if mode == "central":
+                    ax.annotate(f"σ={sg:g}", (e, a), textcoords="offset points", xytext=(4, -10), fontsize=7)
+        for mode, color in (("nodp", "black"), ("cliponly", "grey")):
+            ref = sub[sub["mode"] == mode]
+            if len(ref):
+                ax.axhline(float(ref.acc.iloc[0]), color=color, ls=":", lw=1,
+                           label="no DP" if mode == "nodp" else "clipping only")
+        n = cohort[1:]
+        ax.set(xscale="log", title=f"{n} clients per round (q = {int(n) / 1000:g})", xlabel="ε at δ = 1e-5")
+        ax.grid(alpha=0.3, which="both")
+    axes[0].set_ylabel("final test accuracy (mean ± std, 3 seeds)")
+    axes[0].legend(fontsize=8, loc="lower right")
+    fig.suptitle("E9: accuracy vs privacy, client-level DP-FedAvg on MNIST, N = 1000, 100 rounds")
+    fig.tight_layout()
+    fig.savefig(FIGS / "e9_accuracy_vs_epsilon.png", dpi=150)
+
+
+def inversion() -> None:
+    runs = sorted(d for d in RUNS.glob("*_e9inv_*") if (d / "meta.json").exists())
+    if not runs:
+        print("no inversion run")
+        return
+    d = runs[-1]
+    res = pd.DataFrame(json.loads((d / "results.json").read_text()))
+    res["kind"] = res["scenario"].str.rsplit("_", n=1).str[0]
+    table = res.groupby("kind", sort=False).agg(psnr=("psnr", "mean"), ssim=("ssim", "mean"),
+                                                images=("psnr", "count"), noise=("noise", "first")).reset_index()
+    table.to_csv(FIGS / "e9_inversion.csv", index=False)
+    print(table.round(3).to_string(index=False))
+
+    imgs = np.load(d / "images.npz")
+    rows = [("plain_b1_0", "plain update, B=1"), ("plain_b4_0", "plain update, B=4"),
+            ("noise_1e-03_0", "clipped + noise m=1e-3"), ("noise_3e-01_0", "distributed DP share (σ=1, K=14)"),
+            ("secagg20_0", "SecAgg sum of 20")]
+    fig, axes = plt.subplots(len(rows), 9, figsize=(11, 1.45 * len(rows)))
+    for ax in axes.flat:
+        ax.axis("off")
+    for i, (key, title) in enumerate(rows):
+        if f"{key}_truth" not in imgs:
+            continue
+        t, r = imgs[f"{key}_truth"], imgs[f"{key}_recon"]
+        n = min(4, len(t))
+        for j in range(n):
+            axes[i, j].imshow(t[j], cmap="gray", vmin=0, vmax=1)
+            axes[i, 5 + j].imshow(r[j], cmap="gray", vmin=0, vmax=1)
+        sub = res[res.scenario == key]
+        axes[i, 4].text(0.5, 0.5, f"{title}\nPSNR {sub.psnr.mean():.1f} dB\nSSIM {sub.ssim.mean():.2f}",
+                        ha="center", va="center", fontsize=7, transform=axes[i, 4].transAxes)
+    axes[0, 1].set_title("original", fontsize=8)
+    axes[0, 6].set_title("reconstructed by the server", fontsize=8)
+    fig.suptitle("E9: gradient inversion of one FedSGD update (McMahan CNN, Inverting Gradients attack)")
+    fig.tight_layout()
+    fig.savefig(FIGS / "e9_inversion.png", dpi=150)
+
+
+def main() -> None:
+    FIGS.mkdir(exist_ok=True)
+    df = grid_runs()
+    if len(df):
+        accuracy_vs_epsilon(df)
+    else:
+        print("no finished E9 grid runs")
+    inversion()
+
+
+if __name__ == "__main__":
+    main()

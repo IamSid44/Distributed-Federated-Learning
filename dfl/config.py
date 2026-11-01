@@ -67,6 +67,8 @@ DEFAULTS: dict[str, Any] = {
         "slowdown": {},            # {client_index: factor}, e.g. {4: 5.0}
         "dropout_prob": 0.0,       # per client per round
         "crash": {},               # {client_index: round from which it is dead}
+        "join": {},                # {client_index: first round it may be selected}
+        "exclude": [],             # client indices never selected (retraining without them)
         "sa_drop_after_share": {}, # deployment, SecAgg: {client_index: round}; dies after sending shares
     },
     "comm": {"bytes_per_param": 4},
@@ -100,6 +102,16 @@ DEFAULTS: dict[str, Any] = {
         "weight_ref": 65536,         # client sends w = n_k / weight_ref (<= 1) and w * delta
         "keys_timeout_s": 10.0,      # per key round (advertise, share)
         "unmask_timeout_s": 10.0,
+    },
+    # Differential privacy (WS4, emulation): see dfl.plugins.transforms for the modes.
+    "dp": {
+        "mode": "off",               # off | clip | central | distributed
+        "clip": 1.0,                 # C, client-level L2 bound on the update
+        "sigma": 0.0,                # noise multiplier
+        "delta": 1e-5,
+        "weight_cap": None,          # n_cap: weight = min(n_k / n_cap, 1); None: weight 1
+        "scale_bits": None,          # distributed: None derives s from the wraparound bound
+        "mia": False,                # loss-threshold membership inference on the final model
     },
     # Byzantine clients (WS3, emulation). fraction of N is malicious, chosen once per run.
     "attack": {"name": "none", "fraction": 0.0, "params": {}, "start_round": 0},

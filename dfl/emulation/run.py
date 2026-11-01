@@ -48,6 +48,20 @@ def main(argv: list[str] | None = None) -> str:
 
     (run.dir / "final_model.safetensors").write_bytes(vector_to_bytes(fed.global_model))  # for E0
 
+    dp = cfg["dp"]
+    if dp["mode"] != "off":
+        from dfl.privacy.accounting import epsilon
+
+        sigma = float(dp["sigma"])
+        eps = epsilon(sigma, fed.sample_rate, fed.committed, float(dp["delta"])) if sigma > 0 else float("inf")
+        run.meta.update({"epsilon": eps, "dp_sample_rate": fed.sample_rate, "dp_cohort": fed.dp_cohort})
+    if dp["mia"]:
+        from dfl.privacy.mia import loss_threshold
+
+        members = [fed.by_id[c].shard for c in sorted(fed.participants)]
+        run.meta.update(loss_threshold(fed.trainer, fed.global_model, members, fed.ds.x_test, fed.ds.y_test,
+                                       fed.seed))
+
     # diverged: an update blew the model up (non-finite or out of fixed-point range) and the run
     # stopped there; the reported model is the last finite one.
     # stalled: rounds kept aborting (fewer than K clients could make the deadline) until the
@@ -56,7 +70,9 @@ def main(argv: list[str] | None = None) -> str:
                stalled=fed.stalled,
                final_model_sha256=tensor_hash(fed.global_model), committed=fed.committed,
                attempts=fed.round_id)
-    print(f"run {run.run_id}: final acc {final['accuracy']:.4f}  -> {run.dir}")
+    extra = "".join(f" {k}={run.meta[k]:.3f}" for k in ("epsilon", "mia_auc_sample", "mia_auc_client")
+                    if k in run.meta)
+    print(f"run {run.run_id}: final acc {final['accuracy']:.4f}{extra}  -> {run.dir}")
     return run.run_id
 
 

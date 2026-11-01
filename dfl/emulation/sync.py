@@ -3,7 +3,8 @@
 Every client runs the same plugins the deployed client runs; only the transport
 and the clock are simulated. Faults come from the `sim` config block:
 slowdown factors make stragglers, dropout_prob drops clients for a round, and
-`crash` kills a client from a given round onwards.
+`crash` kills a client from a given round onwards, `join` holds a client back until a given
+round, and `exclude` keeps clients out entirely (unlearning by retraining, E12).
 """
 
 from __future__ import annotations
@@ -16,7 +17,7 @@ import numpy as np
 import torch
 
 from dfl.common.hashing import tensor_hash
-from dfl.common.seeds import rng, set_global_determinism
+from dfl.common.seeds import rng, set_global_determinism, torch_gen
 from dfl.core.round_policy import DeadlinePolicy, Outcome, cohort_size
 from dfl.data.datasets import TensorDataset, load_dataset
 from dfl.data.split import Split, client_id, split_for_run
@@ -25,6 +26,7 @@ from dfl.plugins.aggregators import build_aggregator
 from dfl.plugins.attacks import build_attack, stamp_trigger
 from dfl.plugins.selectors import SELECTORS
 from dfl.plugins.trainers.sgd import SGDTrainer
+from dfl.plugins.transforms import Clip, StochasticQuantize, build_pipeline, dp_weight
 
 
 @dataclass
@@ -35,9 +37,14 @@ class EmuClient:
     slowdown: float = 1.0
     crash_round: int | None = None
     known_dead: bool = False  # what the coordinator believes, learned from missed heartbeats
+    join_round: int = 0
+    excluded: bool = False
 
     def crashed_at(self, round_id: int) -> bool:
         return self.crash_round is not None and round_id >= self.crash_round
+
+    def available(self, round_id: int) -> bool:
+        return not self.known_dead and not self.excluded and round_id >= self.join_round
 
 
 @dataclass
@@ -62,12 +69,15 @@ class Federation:
         sim = cfg["sim"]
         slow = {int(k): float(v) for k, v in (sim.get("slowdown") or {}).items()}
         crash = {int(k): int(v) for k, v in (sim.get("crash") or {}).items()}
+        join = {int(k): int(v) for k, v in (sim.get("join") or {}).items()}
+        exclude = {int(i) for i in sim.get("exclude") or []}
         self.clients = []
         for i, ix in enumerate(self.split.indices):
             cid = client_id(i)
             t = torch.as_tensor(ix, device=self.device)
             shard = Shard(cid, self.ds.x_train[t], self.ds.y_train[t])
-            self.clients.append(EmuClient(i, cid, shard, slow.get(i, 1.0), crash.get(i)))
+            self.clients.append(EmuClient(i, cid, shard, slow.get(i, 1.0), crash.get(i), join_round=join.get(i, 0),
+                                          excluded=i in exclude))
         self.by_id = {c.client_id: c for c in self.clients}
 
         self.trainer = SGDTrainer(cfg["train"], self.ds.input_shape[0], self.ds.num_classes, self.device)
@@ -84,7 +94,16 @@ class Federation:
         self.cum_bytes = 0
         self.diverged = False
         self.stalled = False
+        self.participants: set[str] = set()  # clients whose update entered a committed aggregate
+        # Called after every commit with (round_id, model before the round, inputs); E12 stores
+        # checkpoints and client updates through this.
+        self.observers: list = []
         self._setup_adversary()
+        dp = cfg["dp"]
+        k = int(cfg["round"]["min_participants"])
+        self.dp_cohort = cohort_size(cfg["round"], len(self.clients))
+        self.pipeline = build_pipeline(dp, k, self.dp_cohort)
+        self.sample_rate = self.dp_cohort / len(self.clients)
 
     # ------------------------------------------------------------------ WS3 setup
     def _setup_adversary(self) -> None:
@@ -125,6 +144,21 @@ class Federation:
             out.append(WeightedInput(f"g{j:03d}", vec, sum(m.weight for m in members), is_sum=True))
         return out
 
+    def _client_input(self, cid: str, delta: torch.Tensor, n_k: int, ctx: RoundContext) -> WeightedInput:
+        """The client's upload: the raw delta in plain mode, T(w * clip(delta)) in DP mode."""
+        weighting = self.cfg["aggregation"]["weighting"]
+        if self.pipeline is None:
+            return WeightedInput(cid, delta, float(n_k) if weighting == "samples" else 1.0)
+        w = dp_weight(n_k, self.cfg["dp"], weighting)
+        return WeightedInput(cid, self.pipeline.run(delta, w, ctx), w, is_sum=True)
+
+    def _central_noise(self, agg: torch.Tensor, inputs: list[WeightedInput], r: int) -> torch.Tensor:
+        """Central DP: the server adds N(0, sigma^2 C^2) to the weighted sum, i.e. divided by sum w."""
+        dp = self.cfg["dp"]
+        std = float(dp["sigma"]) * float(dp["clip"]) / sum(i.weight for i in inputs)
+        g = torch_gen(self.seed, "dp_central", r, device=agg.device)
+        return agg + std * torch.randn(agg.shape, generator=g, device=agg.device, dtype=agg.dtype)
+
     # ------------------------------------------------------------------ timing model
     def _client_time(self, c: EmuClient) -> float:
         tc = self.cfg["train"]
@@ -143,7 +177,7 @@ class Federation:
         self.round_id += 1
         k = int(cfg["round"]["min_participants"])
 
-        infos = [ClientInfo(c.client_id, len(c.shard), alive=not c.known_dead) for c in self.clients]
+        infos = [ClientInfo(c.client_id, len(c.shard), alive=c.available(r)) for c in self.clients]
         size = cohort_size(cfg["round"], sum(i.alive for i in infos))
         cohort = self.selector.select(infos, size, rng(self.seed, "select", r))
 
@@ -201,7 +235,7 @@ class Federation:
             return row
 
         weighting = cfg["aggregation"]["weighting"]
-        inputs, losses = [], []
+        inputs, losses, norms = [], [], []
         attacking = self.attack is not None and r >= self.attack_start
         bad = [c for c in decision.accepted if attacking and c in self.malicious]
         for cid in decision.accepted:  # late and dropped clients' work is discarded, so skip it
@@ -211,9 +245,10 @@ class Federation:
             ctx = RoundContext(r, self.seed, self.global_model, cfg, client_id=cid,
                                n_samples=len(c.shard), min_participants=k)
             delta, n_k, loss = self.trainer.train(self.global_model, c.shard, ctx)
-            w = float(n_k) if weighting == "samples" else 1.0
-            inputs.append(WeightedInput(cid, delta, w))
+            norms.append(float(delta.norm()))
+            inputs.append(self._client_input(cid, delta, n_k, ctx))
             losses.append(loss)
+        row["update_norm_median"] = float(np.median(norms)) if norms else float("nan")
         if bad:  # attackers go last: the colluding ones read the honest updates' statistics
             honest = torch.stack([i.vector for i in inputs]) if inputs else None
             stats = {} if honest is None else {
@@ -230,7 +265,7 @@ class Federation:
                     delta, n_k, loss = self.trainer.train(self.global_model, shard, ctx)
                 delta = self.attack.corrupt(delta, shard, ctx)
                 w = float(n_k) if weighting == "samples" else 1.0
-                inputs.append(WeightedInput(cid, delta, w))
+                inputs.append(WeightedInput(cid, delta, w))  # an attacker skips clipping and noise
         row["malicious"] = len(bad)
 
         agg_ctx = RoundContext(r, self.seed, self.global_model, cfg, min_participants=k)
@@ -249,14 +284,26 @@ class Federation:
             self.diverged = True
             row["outcome"] = "diverged"
             return row
+        if cfg["dp"]["mode"] == "central" and float(cfg["dp"]["sigma"]) > 0:
+            agg = self._central_noise(agg, grouped, r)
         new_model = self.global_model + float(cfg["aggregation"]["server_lr"]) * agg
         if not torch.isfinite(new_model).all():
             self.diverged = True
             row["outcome"] = "diverged"
             return row
+        for obs in self.observers:
+            obs(r, self.global_model, inputs)
         self.global_model = new_model
         self.committed += 1
+        self.participants.update(i.source_id for i in inputs)
         row["committed_round"] = self.committed
+        if self.pipeline is not None:
+            clip = self.pipeline.get(Clip)
+            row["clipped_frac"] = clip.clipped / max(clip.seen, 1)
+            clip.clipped = clip.seen = 0
+            quant = self.pipeline.get(StochasticQuantize)
+            if quant is not None:
+                row["saturated"], quant.saturated = quant.saturated, 0
         row["train_loss"] = float(np.mean(losses)) if losses else float("nan")
         row["model_sha256"] = tensor_hash(self.global_model)
         if self.committed % int(cfg["eval"]["every"]) == 0 or self.committed == int(cfg["rounds"]):
