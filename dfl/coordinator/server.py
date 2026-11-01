@@ -36,7 +36,7 @@ import grpc
 from dfl.blobstore.pool import BlobPool
 from dfl.common.hashing import tensor_hash
 from dfl.common.seeds import rng, set_global_determinism
-from dfl.common.serialize import bytes_to_vector, vector_to_bytes
+from dfl.common.serialize import bytes_to_vector, load_vector, vector_to_bytes
 from dfl.config import config_hash, load_config
 from dfl.coordinator.log import LocalLog, NotLeader, ReplicatedLog
 from dfl.coordinator.secagg_leader import SecAggLeaderMixin, secagg_groups_for
@@ -44,6 +44,7 @@ from dfl.coordinator.state import Phase, RoundState
 from dfl.core.round_policy import DeadlinePolicy, cohort_size
 from dfl.interfaces import ClientInfo, RoundContext, WeightedInput
 from dfl.plugins.aggregators import build_aggregator
+from dfl.plugins.attacks import build_attack, triggered_test_set
 from dfl.plugins.selectors import SELECTORS
 from dfl.proto import fl_pb2 as pb
 from dfl.proto import fl_pb2_grpc as rpc
@@ -108,6 +109,11 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
 
         set_global_determinism(self.seed)
         self.trainer, self.x_test, self.y_test, self.split_digest = server_workload(cfg)
+        self.asr_set = None
+        attack = (build_attack(cfg["attack"], int(cfg["clients"]["n"]), 1, int(self.y_test.max()) + 1)
+                  if self.x_test is not None else None)
+        if attack is not None and hasattr(attack, "target"):
+            self.asr_set = triggered_test_set(self.x_test, self.y_test, attack, float(self.x_test.max()))
 
     # ================================================================== helpers
     @property
@@ -139,6 +145,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         self.events.flush()
 
     def _failpoint(self, point: str, round_id: int) -> None:
+        self._event("phase", round_id=round_id, point=point)  # the chaos engine and dashboard key on these
         if (round_id, point) not in self.failpoints:
             return
         marker = self.run.dir / f"failpoint_{round_id}_{point}.fired"
@@ -361,7 +368,11 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         if self.sm.model_hash:
             return bytes_to_vector(await asyncio.to_thread(self.blobs.get, self.sm.model_hash)), \
                 self.sm.model_hash
-        model = self.trainer.init_model(self.seed).cpu()  # deterministic: any leader gets the same
+        init = (self.cfg.get("init") or {}).get("model_path")
+        if init:  # a pre-trained checkpoint (demo acts start from one)
+            model = load_vector(init)
+        else:
+            model = self.trainer.init_model(self.seed).cpu()  # deterministic: any leader gets the same
         base_hash, _ = await asyncio.to_thread(self.blobs.put, vector_to_bytes(model), "model")
         return model, base_hash
 
@@ -536,6 +547,9 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         if self.sm.committed_rounds % every == 0 or self.sm.committed_rounds == self.target:
             m = await asyncio.to_thread(self.trainer.evaluate, new_model, self.x_test, self.y_test)
             row.update(test_loss=m["loss"], test_acc=m["accuracy"])
+            if self.asr_set is not None:  # backdoor success: triggered test images sent to the target
+                a = await asyncio.to_thread(self.trainer.evaluate, new_model, *self.asr_set)
+                row["asr"] = a["accuracy"]
         self._log_row(row, track)
         return new_model, model_hash
 

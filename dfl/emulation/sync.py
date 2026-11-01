@@ -18,6 +18,7 @@ import torch
 
 from dfl.common.hashing import tensor_hash
 from dfl.common.seeds import rng, set_global_determinism, torch_gen
+from dfl.common.serialize import load_vector
 from dfl.core.round_policy import DeadlinePolicy, Outcome, cohort_size
 from dfl.data.datasets import TensorDataset, load_dataset
 from dfl.data.split import Split, client_id, split_for_run
@@ -84,7 +85,8 @@ class Federation:
         self.aggregator = build_aggregator(cfg["aggregation"])
         self.selector = SELECTORS[cfg["round"]["selector"]]()
         self.policy = DeadlinePolicy(cfg["round"]["deadline"])
-        self.global_model = self.trainer.init_model(self.seed)
+        init = (cfg.get("init") or {}).get("model_path")
+        self.global_model = load_vector(init, self.device) if init else self.trainer.init_model(self.seed)
         self.n_params = self.global_model.numel()
         self.model_bytes = self.n_params * int(cfg["comm"]["bytes_per_param"])
 

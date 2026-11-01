@@ -21,6 +21,7 @@ import time
 
 import grpc
 
+from dfl.common.routes import route
 from dfl.coordinator.log import NotLeader, ReplicatedLog
 from dfl.coordinator.state import RoundStateMachine
 from dfl.proto import fl_pb2 as pb
@@ -93,7 +94,7 @@ class RaftLog(ReplicatedLog, rrpc.RaftServicer):
         self.rpc_timeout_s = rpc_timeout_s
         self.propose_timeout_s = propose_timeout_s
         self._pending: dict[int, tuple[int, asyncio.Future]] = {}
-        self._channels = {p: grpc.aio.insecure_channel(a) for p, a in raft_addrs.items() if p != node_id}
+        self._channels = {p: grpc.aio.insecure_channel(route(a)) for p, a in raft_addrs.items() if p != node_id}
         self._stubs = {p: rrpc.RaftStub(ch) for p, ch in self._channels.items()}
         self._server: grpc.aio.Server | None = None
         self._ticker: asyncio.Task | None = None

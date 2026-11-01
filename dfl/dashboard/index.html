@@ -1,0 +1,156 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DFL live run</title>
+<style>
+  :root {
+    --bg: #0f1216; --panel: #171b21; --line: #262c35; --text: #e6e9ee; --muted: #8a94a3;
+    --accent: #5aa9ff; --ok: #3ccf8e; --warn: #f2b84b; --bad: #ff6b6b; --byz: #c77dff; --idle: #4a5260;
+    --font: ui-sans-serif, system-ui, "Segoe UI", Roboto, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 var(--font); }
+  header { display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: baseline; padding: 14px 16px;
+           border-bottom: 1px solid var(--line); }
+  header h1 { font-size: 18px; margin: 0; font-weight: 600; }
+  header .meta { color: var(--muted); font-size: 13px; }
+  .tag { display: inline-block; padding: 1px 8px; border-radius: 10px; background: var(--line); font-size: 12px; }
+  main { display: grid; gap: 12px; padding: 12px 16px; grid-template-columns: repeat(12, 1fr); }
+  section { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 12px; min-width: 0; }
+  section h2 { font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted);
+               margin: 0 0 10px; font-weight: 600; }
+  .w3 { grid-column: span 3; } .w4 { grid-column: span 4; } .w5 { grid-column: span 5; }
+  .w6 { grid-column: span 6; } .w7 { grid-column: span 7; } .w8 { grid-column: span 8; } .w12 { grid-column: span 12; }
+  @media (max-width: 900px) { main > section { grid-column: span 12 !important; } }
+  .nodes { display: flex; gap: 8px; flex-wrap: wrap; }
+  .node { flex: 1 1 90px; border: 1px solid var(--line); border-radius: 6px; padding: 8px; text-align: center; }
+  .node b { display: block; font-size: 16px; }
+  .node.leader { border-color: var(--ok); box-shadow: inset 0 0 0 1px var(--ok); }
+  .node.down { opacity: .45; border-style: dashed; }
+  .node.stale { border-color: var(--warn); } .node.stale .role { color: var(--warn); }
+  .role { font-size: 12px; color: var(--muted); }
+  .node.leader .role { color: var(--ok); }
+  .sm { display: flex; flex-wrap: wrap; gap: 4px; }
+  .st { padding: 4px 8px; border-radius: 4px; background: var(--line); color: var(--muted); font-size: 12px; }
+  .st.on { background: var(--accent); color: #06111f; font-weight: 600; }
+  .big { font-size: 28px; font-weight: 600; }
+  .clients { display: grid; grid-template-columns: repeat(auto-fill, minmax(64px, 1fr)); gap: 6px; }
+  .cl { border-radius: 6px; padding: 6px 4px; text-align: center; font-size: 12px; background: var(--idle); }
+  .cl small { display: block; opacity: .85; font-size: 10px; }
+  .cl.training { background: #2f4d73; } .cl.uploaded { background: #1f6b4c; } .cl.late { background: #8a6418; }
+  .cl.dead { background: #5c2328; text-decoration: line-through; } .cl.byz { outline: 2px solid var(--byz); }
+  .checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 6px; }
+  .ck { display: flex; gap: 6px; align-items: center; font-size: 12px; }
+  .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--idle); flex: none; }
+  .dot.pass { background: var(--ok); } .dot.FAIL { background: var(--bad); }
+  canvas { width: 100%; height: 190px; display: block; }
+  .legend { display: flex; gap: 14px; font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .legend i { display: inline-block; width: 10px; height: 3px; vertical-align: middle; margin-right: 4px; }
+  .feed { font-family: ui-monospace, Consolas, monospace; font-size: 12px; max-height: 190px; overflow: auto;
+          color: var(--muted); }
+  .feed div { padding: 2px 0; border-bottom: 1px solid var(--line); }
+  .feed b { color: var(--warn); font-weight: 600; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-size: 13px; }
+  .kv span:nth-child(odd) { color: var(--muted); }
+  #conn { margin-left: auto; }
+</style>
+</head>
+<body>
+<header>
+  <h1>DFL live run</h1>
+  <span class="meta" id="run">waiting for a deployed run…</span>
+  <span class="tag" id="mode"></span>
+  <span class="tag" id="conn">connecting</span>
+</header>
+<main>
+  <section class="w5"><h2>Raft replicas</h2><div class="nodes" id="nodes"></div></section>
+  <section class="w4"><h2>Round state machine</h2>
+    <div class="big" id="round">–</div><div class="sm" id="sm"></div></section>
+  <section class="w3"><h2>Run</h2><div class="kv" id="kv"></div></section>
+  <section class="w7"><h2>Clients</h2><div class="clients" id="clients"></div>
+    <div class="legend"><span>■ training</span><span style="color:#3ccf8e">■ uploaded</span>
+      <span style="color:#f2b84b">■ late</span><span style="color:#ff6b6b">■ dead</span>
+      <span style="color:#c77dff">□ Byzantine</span></div></section>
+  <section class="w5"><h2>Checkers (live)</h2><div class="checks" id="checks"></div>
+    <div class="legend" id="checks_t"></div></section>
+  <section class="w6"><h2>Accuracy and attack success</h2><canvas id="acc"></canvas>
+    <div class="legend"><span><i style="background:#5aa9ff"></i>test accuracy</span>
+      <span><i style="background:#ff6b6b"></i>backdoor success (ASR)</span></div></section>
+  <section class="w6"><h2>Bytes per round</h2><canvas id="bytes"></canvas>
+    <div class="legend"><span><i style="background:#3ccf8e"></i>up</span>
+      <span><i style="background:#5aa9ff"></i>down</span></div></section>
+  <section class="w12"><h2>Faults injected</h2><div class="feed" id="feed"></div></section>
+</main>
+<script>
+const $ = id => document.getElementById(id);
+const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+
+function line(canvas, series, ymin, ymax, fmt) {
+  const dpr = window.devicePixelRatio || 1, w = canvas.clientWidth, h = canvas.clientHeight;
+  canvas.width = w * dpr; canvas.height = h * dpr;
+  const g = canvas.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, w, h);
+  const L = 44, R = 8, T = 8, B = 20, xs = series.flatMap(s => s.pts.map(p => p[0]));
+  if (!xs.length) return;
+  const x0 = Math.min(...xs), x1 = Math.max(...xs, x0 + 1);
+  const X = x => L + (x - x0) / (x1 - x0) * (w - L - R), Y = y => T + (1 - (y - ymin) / (ymax - ymin)) * (h - T - B);
+  g.strokeStyle = css("--line"); g.fillStyle = css("--muted"); g.font = "11px sans-serif"; g.lineWidth = 1;
+  for (let i = 0; i <= 4; i++) {
+    const y = ymin + (ymax - ymin) * i / 4; g.beginPath(); g.moveTo(L, Y(y)); g.lineTo(w - R, Y(y)); g.stroke();
+    g.fillText(fmt(y), 2, Y(y) + 4);
+  }
+  g.fillText("round " + x0, L, h - 4); g.fillText(String(x1), w - R - 20, h - 4);
+  for (const s of series) {
+    if (!s.pts.length) continue;
+    g.strokeStyle = s.color; g.lineWidth = 2; g.beginPath();
+    s.pts.forEach(([x, y], i) => i ? g.lineTo(X(x), Y(y)) : g.moveTo(X(x), Y(y))); g.stroke();
+  }
+}
+
+function render(s) {
+  if (!s.run) return;
+  $("run").textContent = s.run + (s.finished ? "  (finished)" : "");
+  $("mode").textContent = `${s.workload} · ${s.mode} · ${s.aggregator} · K=${s.k}` + (s.attack !== "none" ? ` · attack: ${s.attack}` : "");
+  $("nodes").innerHTML = Object.entries(s.nodes).map(([n, v]) =>
+    `<div class="node ${v.role.replace("stale leader", "stale")}"><b>${n}</b><span class="role">${v.role}</span><div class="role">term ${v.term}</div></div>`).join("");
+  const ph = s.phase || {};
+  $("round").textContent = ph.round_id == null ? "–" : `round ${ph.round_id}`;
+  $("sm").innerHTML = s.points.filter(p => s.mode === "secagg" || !["keys", "unmasking"].includes(p))
+    .map(p => `<span class="st ${p === ph.point ? "on" : ""}">${p.replace("_", " ")}</span>`).join("");
+  const rows = s.rows.filter(r => r.committed_round), last = rows[rows.length - 1] || {};
+  const aborted = s.rows.filter(r => r.outcome === "abort").length;
+  $("kv").innerHTML = [["committed", `${last.committed_round || 0} / ${s.rounds_target}`],
+    ["aborted rounds", aborted], ["test accuracy", last.test_acc != null ? (last.test_acc * 100).toFixed(2) + "%" : "–"],
+    ["ASR", last.asr != null ? (last.asr * 100).toFixed(1) + "%" : "–"],
+    ["ε spent", s.dp === "off" ? "DP off" : (s.epsilon != null ? s.epsilon.toFixed(2) : "–")],
+    ["leader", s.leader || "–"]].map(([k, v]) => `<span>${k}</span><span>${v}</span>`).join("");
+  $("clients").innerHTML = Object.entries(s.clients).map(([c, v]) =>
+    `<div class="cl ${v.status} ${v.byzantine ? "byz" : ""}">${c}<small>${v.status}</small></div>`).join("");
+  $("checks").innerHTML = Object.entries(s.checks || {}).map(([k, [st, d]]) =>
+    `<div class="ck" title="${d.replace(/"/g, "&quot;")}"><span class="dot ${st}"></span>${k} ${st}</div>`).join("");
+  $("checks_t").textContent = s.checks_t ? `checked ${Math.round(s.now - s.checks_t)} s ago` : "";
+  line($("acc"), [
+    {color: css("--accent"), pts: rows.filter(r => r.test_acc != null).map(r => [r.committed_round, r.test_acc])},
+    {color: css("--bad"), pts: rows.filter(r => r.asr != null).map(r => [r.committed_round, r.asr])}],
+    0, 1, y => (y * 100).toFixed(0) + "%");
+  const mb = r => (r || 0) / 1e6, ymax = Math.max(1, ...rows.map(r => Math.max(mb(r.bytes_up), mb(r.bytes_down))));
+  line($("bytes"), [
+    {color: css("--ok"), pts: rows.map(r => [r.committed_round, mb(r.bytes_up)])},
+    {color: css("--accent"), pts: rows.map(r => [r.committed_round, mb(r.bytes_down)])}],
+    0, ymax * 1.1, y => y.toFixed(1) + " MB");
+  $("feed").innerHTML = s.chaos.slice().reverse().map(a =>
+    `<div>${new Date(a.t * 1000).toLocaleTimeString()} at ${JSON.stringify(a.at)} <b>${JSON.stringify(a.do)}</b></div>`).join("")
+    || "<div>no faults injected yet</div>";
+}
+
+function connect() {
+  const ws = new WebSocket(`ws://${location.host}/ws`);
+  ws.onopen = () => { $("conn").textContent = "live"; $("conn").style.color = css("--ok"); };
+  ws.onmessage = e => render(JSON.parse(e.data));
+  ws.onclose = () => { $("conn").textContent = "reconnecting"; $("conn").style.color = css("--warn"); setTimeout(connect, 1000); };
+}
+connect();
+</script>
+</body>
+</html>

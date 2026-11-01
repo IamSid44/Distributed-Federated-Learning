@@ -1,8 +1,8 @@
 """Dataset loading into plain tensors.
 
-The course will supply a classifier and dataset; until then the spec runs use
-MNIST / FashionMNIST / CIFAR-10 from torchvision. Adding the supplied dataset
-means adding one loader to LOADERS. Everything else reads `dataset.name` from config.
+The dataset and model are our own choice: the experiments use MNIST (also available:
+FashionMNIST, CIFAR-10) from torchvision. Adding a dataset means adding one loader to
+LOADERS. Everything else reads `dataset.name` from config.
 """
 
 from __future__ import annotations

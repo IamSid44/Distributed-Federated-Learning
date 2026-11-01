@@ -117,7 +117,10 @@ DEFAULTS: dict[str, Any] = {
         "mia": False,                # loss-threshold membership inference on the final model
     },
     # Byzantine clients (WS3, emulation). fraction of N is malicious, chosen once per run.
-    "attack": {"name": "none", "fraction": 0.0, "params": {}, "start_round": 0},
+    # clients: explicit malicious client indices (deployment demos); None: a seeded random `fraction` of N.
+    "attack": {"name": "none", "fraction": 0.0, "params": {}, "start_round": 0, "clients": None},
+    # Start from a checkpoint instead of a fresh init: a flat-vector .safetensors (or a .pt tensor).
+    "init": {"model_path": None},
     # Deterministic fault injection. failpoints: [{round: 3, point: after_aggregated}, ...]
     "chaos": {"failpoints": []},
 }

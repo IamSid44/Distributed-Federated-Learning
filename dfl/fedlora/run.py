@@ -23,6 +23,7 @@ import torch
 
 from dfl.common.hashing import tensor_hash
 from dfl.common.seeds import set_global_determinism, torch_gen
+from dfl.common.serialize import load_vector
 from dfl.config import load_config
 from dfl.data.split import client_id
 from dfl.fedlora.data import load_domain
@@ -91,7 +92,8 @@ def main(argv: list[str] | None = None) -> str:
             tcfg["method"] = "naive"
         trainer = LoRATrainer(tcfg, device, seed)
         model, loras = trainer.model, trainer.loras
-        global_vec = trainer.init_model(seed)
+        init = (cfg.get("init") or {}).get("model_path")
+        global_vec = load_vector(init) if init else trainer.init_model(seed)
         n_shared = global_vec.numel()
         if method == "local":
             local_vecs = {s.client_id: global_vec.clone() for s in shards}

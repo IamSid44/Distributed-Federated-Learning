@@ -1,0 +1,27 @@
+# WS0 "done when": 50 rounds under a mixed scenario, every checker green, and a second run of the
+# same scenario reproducing the same final model hash (C10 across the two runs).
+#   python -m dfl.chaos.engine experiments/chaos/mixed.yaml          (run it twice)
+#   python -m dfl.checkers.post runs/<first> runs/<second>
+name: mixed
+config: experiments/e5/base.yaml
+overrides: [name=chaos_mixed, rounds=50, deploy.client_device=cpu]
+replicas: 3
+steps:
+  - at: {round: 3}                                   # a slow, jittery link for one client
+    do: {netem: {client: 4, delay_ms: 2000, jitter_ms: 500}}
+  - at: {round: 8, phase: after_aggregated}          # leader dies mid-round
+    do: {kill: coordinator-leader}
+  - at: {round: 14, phase: collecting}               # leader cut off from the other replicas
+    do: {partition: leader}
+  - at: {round: 18}
+    do: {heal: partition}
+  - at: {round: 22}                                  # a bandwidth-starved client
+    do: {netem: {client: 2, rate_kbps: 4000}}
+  - at: {round: 27, phase: after_committed}          # leader dies right after a commit
+    do: {kill: coordinator-leader}
+  - at: {round: 33, phase: after_open}               # leader dies right after opening a round
+    do: {kill: coordinator-leader}
+  - at: {round: 38}
+    do: {heal: all}
+  - at: {round: 42}                                  # a client crashes for good
+    do: {kill: {client: 1}}

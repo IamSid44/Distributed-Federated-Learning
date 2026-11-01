@@ -18,6 +18,7 @@ from concurrent import futures
 import grpc
 
 from dfl.blobstore.store import BlobCorrupted, BlobStore
+from dfl.common.routes import route
 from dfl.proto import fl_pb2 as pb
 from dfl.proto import fl_pb2_grpc as rpc
 
@@ -44,7 +45,7 @@ class BlobClient:
 
     def __init__(self, address: str, timeout: float = 30.0):
         self.address = address
-        self.channel = grpc.insecure_channel(address, options=GRPC_OPTIONS)
+        self.channel = grpc.insecure_channel(route(address), options=GRPC_OPTIONS)
         self.stub = rpc.BlobStoreStub(self.channel)
         self.timeout = timeout
 

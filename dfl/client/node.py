@@ -32,11 +32,13 @@ import numpy as np
 import torch
 
 from dfl.blobstore.pool import BlobPool
+from dfl.common.routes import route
 from dfl.common.seeds import rng, set_global_determinism
 from dfl.common.serialize import bytes_to_vector, vector_to_bytes
 from dfl.config import config_hash, load_config
 from dfl.data.split import client_id
 from dfl.interfaces import RoundContext
+from dfl.plugins.attacks import NEEDS_BENIGN_STATS, build_attack, malicious_indices
 from dfl.proto import fl_pb2 as pb
 from dfl.proto import fl_pb2_grpc as rpc
 from dfl.secagg.protocol import RevealRefused, RevealStore, SecAggAbort, SecAggClient, quantize
@@ -64,6 +66,14 @@ class ClientNode:
         self.trainer, self.shard, self.device = client_workload(cfg, index, dev)  # this client's data only
 
         sim = cfg["sim"]
+        ac = cfg["attack"]
+        self.attack = None  # Byzantine client (demo act 4): poisons its data and/or its update
+        if index in malicious_indices(ac, int(cfg["clients"]["n"]), self.seed):
+            if ac["name"] in NEEDS_BENIGN_STATS:
+                raise ValueError(f"attack {ac['name']!r} needs the honest updates' statistics; emulation only")
+            nc = int(self.shard.y.max()) + 1 if self.shard.y.dtype == torch.long else 10
+            self.attack = build_attack(ac, int(cfg["clients"]["n"]), 1, nc)
+        self.attack_start = int(ac.get("start_round", 0))
         self.slowdown = float({int(k): v for k, v in (sim.get("slowdown") or {}).items()}.get(index, 1.0))
         self.crash_round = {int(k): int(v) for k, v in (sim.get("crash") or {}).items()}.get(index)
         drops = sim.get("sa_drop_after_share") or {}
@@ -137,7 +147,7 @@ class ClientNode:
             addr = hint or addrs[i % len(addrs)]
             hint = ""
             i += 1
-            ch = grpc.aio.insecure_channel(addr)
+            ch = grpc.aio.insecure_channel(route(addr))  # via a fault proxy under the chaos engine
             stub = rpc.CoordinatorStub(ch)
             try:
                 reply = await stub.Join(pb.JoinRequest(client_id=self.cid, n_samples=len(self.shard)),
@@ -258,7 +268,11 @@ class ClientNode:
         if self.abandon_stale:
             ctx.extra["should_stop"] = lambda: self.newest_round > r
         t_train = time.monotonic()
-        delta, n_k, loss = await asyncio.to_thread(self.trainer.train, model, self.shard, ctx)
+        attacking = self.attack is not None and r >= self.attack_start
+        shard = self.attack.poison_shard(self.shard, ctx) if attacking else self.shard
+        delta, n_k, loss = await asyncio.to_thread(self.trainer.train, model, shard, ctx)
+        if attacking:
+            delta = self.attack.corrupt(delta, shard, ctx)
         train_s = time.monotonic() - t_train
         if self.slowdown > 1.0:  # a slower device takes proportionally longer
             await asyncio.sleep((self.slowdown - 1.0) * train_s)

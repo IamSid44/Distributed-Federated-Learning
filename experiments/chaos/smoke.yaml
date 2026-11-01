@@ -1,0 +1,17 @@
+# A short scenario that exercises every chaos action once (about 3 minutes).
+#   python -m dfl.chaos.engine experiments/chaos/smoke.yaml
+name: smoke
+config: experiments/e5/base.yaml
+overrides: [name=chaos_smoke, rounds=8, deploy.client_device=cpu]
+replicas: 3
+steps:
+  - at: {round: 1, phase: after_open}
+    do: {netem: {client: 4, delay_ms: 1500, jitter_ms: 200}}
+  - at: {round: 2, phase: after_aggregated}
+    do: {kill: coordinator-leader}
+  - at: {round: 3, phase: collecting}
+    do: {partition: leader}
+  - at: {round: 5}
+    do: {heal: all}
+  - at: {round: 6}
+    do: {kill: {client: 1}}

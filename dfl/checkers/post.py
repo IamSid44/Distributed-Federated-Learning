@@ -67,13 +67,11 @@ class RunView:
         self.blobs = [BlobStore(p) for p in sorted((procs / "blobs").glob("b*"))]
 
     def _read_logs(self) -> dict[str, list[tuple[int, bytes]]]:
-        from dfl.raft.storage import FileStorage
+        from dfl.raft.storage import read_log_readonly
 
         out = {}
-        for raft_dir in sorted(self.state_dir.glob("*/raft")):
-            st = FileStorage(raft_dir)
-            out[raft_dir.parent.name] = [(e.term, e.command) for e in st.log]
-            st.close()
+        for raft_dir in sorted(self.state_dir.glob("*/raft")):  # read-only: replicas may still be running
+            out[raft_dir.parent.name] = [(e.term, e.command) for e in read_log_readonly(raft_dir)]
         single = self.state_dir / "coordinator" / "log.bin"
         if not out and single.exists():
             from dfl.coordinator.log import LocalLog
@@ -82,6 +80,8 @@ class RunView:
             hdr = LocalLog._HDR
             while off + hdr.size <= len(data):
                 (n,) = hdr.unpack_from(data, off)
+                if off + hdr.size + n > len(data):
+                    break  # an entry still being written
                 entries.append((1, data[off + hdr.size: off + hdr.size + n]))
                 off += hdr.size + n
             out["coord-1"] = entries
