@@ -9,6 +9,7 @@ import argparse
 import sys
 
 from dfl.config import load_config
+from dfl.emulation.fedbuff import FedBuff
 from dfl.emulation.sync import Federation
 from dfl.runs import Run
 
@@ -32,7 +33,7 @@ def main(argv: list[str] | None = None) -> str:
     a = ap.parse_args(argv)
     cfg = load_config(a.config, a.overrides)
     run = Run(cfg)
-    fed = Federation(cfg)
+    fed = FedBuff(cfg) if cfg["async"]["enabled"] else Federation(cfg)
     run.write_json("split.json", fed.split_manifest())
     run.meta.update({"n_params": fed.n_params, "split_sha256": fed.split.digest(), "device": str(fed.device)})
 
@@ -48,6 +49,8 @@ def main(argv: list[str] | None = None) -> str:
 
     (run.dir / "final_model.safetensors").write_bytes(vector_to_bytes(fed.global_model))  # for E0
 
+    if cfg["async"]["enabled"]:
+        run.meta.update({"staleness_hist": fed.staleness_hist, "sim_clock_s": fed.sim_clock})
     dp = cfg["dp"]
     if dp["mode"] != "off":
         from dfl.privacy.accounting import epsilon

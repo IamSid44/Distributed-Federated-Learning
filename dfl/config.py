@@ -103,6 +103,8 @@ DEFAULTS: dict[str, Any] = {
         "keys_timeout_s": 10.0,      # per key round (advertise, share)
         "unmask_timeout_s": 10.0,
     },
+    # Asynchronous FedBuff (WS5, emulation, plain mode only); `rounds` then counts server steps.
+    "async": {"enabled": False, "concurrency": 10, "buffer": 10},
     # Differential privacy (WS4, emulation): see dfl.plugins.transforms for the modes.
     "dp": {
         "mode": "off",               # off | clip | central | distributed

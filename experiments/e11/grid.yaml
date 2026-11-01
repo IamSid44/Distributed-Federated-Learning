@@ -1,0 +1,37 @@
+# E11 (stretch): async FedBuff vs sync FedAvg under the same speed and bandwidth profile.
+# 20 clients: 4 run 5x slower, 4 run 2x slower. Every method gets about 600 client updates.
+#   sync       cohort 10, waits for all of it (round time = slowest member)
+#   sync_os    over-selection: cohort 13, K = 10, adaptive deadline drops the slowest
+#   async_b10  FedBuff, 10 clients training at once, server step every 10 arrivals
+#   async_b5   FedBuff, server step every 5 arrivals (rounds = server steps, so 120)
+#   python -m dfl.grid experiments/e11/grid.yaml
+base: ../spec_base.yaml
+name: e11
+seeds: [0, 1, 2]
+fixed:
+  clients.n: 20
+  train.model: small_cnn
+  train.local_epochs: 1
+  eval.every: 2
+  sim.slowdown: {0: 5.0, 1: 5.0, 2: 5.0, 3: 5.0, 4: 2.0, 5: 2.0, 6: 2.0, 7: 2.0}
+axes:
+  method:
+    sync:
+      rounds: 60
+      round.cohort_size: 10
+      round.min_participants: 10
+      round.deadline: {policy: fixed, fixed_s: 1000.0}
+    sync_os:
+      rounds: 60
+      round.cohort_size: 13
+      round.min_participants: 10
+      round.deadline: {policy: adaptive, min_s: 1.0, mult: 2.0, window: 5, cap_s: 30.0, extension_frac: 0.5}
+    async_b10:
+      rounds: 60
+      round.min_participants: 1
+      async: {enabled: true, concurrency: 10, buffer: 10}
+    async_b5:
+      rounds: 120
+      round.min_participants: 1
+      eval.every: 4
+      async: {enabled: true, concurrency: 10, buffer: 5}
