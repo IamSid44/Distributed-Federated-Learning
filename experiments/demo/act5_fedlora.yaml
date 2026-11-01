@@ -1,0 +1,9 @@
+# Act 5 (2 min): the same control plane federates LoRA adapters across text domains. Starts from a
+# federated adapter; two live rounds through Raft and the blob store. The dashboard shows bytes per
+# round (1.6 MB of adapter vs 2 GB for the full model); the runner then prints a prompt answered
+# by the base model and by the federated one.
+name: act5_fedlora
+config: experiments/e10/deploy.yaml
+overrides: [name=demo_act5, rounds=2, init.model_path=datasets/checkpoints/demo_fedlora_ffa.pt]
+replicas: 3
+steps: []

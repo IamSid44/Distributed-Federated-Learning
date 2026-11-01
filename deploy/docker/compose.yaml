@@ -1,0 +1,71 @@
+# Three-machine deployment (workflow section 7): machine a runs blob1, replica r0 and clients 0-1;
+# b runs blob2, r1 and clients 2-3; c runs r2 and client 4. Every container uses the host network,
+# so `tc netem` inside one shapes that machine's real interface (the spec's
+# `netem: {machine: B, delay: 300ms, loss: 5%}`), and NET_ADMIN lets the chaos backend do it.
+#
+#   python -m dfl.deploy.multi --hosts IP_A IP_B IP_C --config experiments/e1/iid.yaml --name lab_e1
+#   docker compose -f deploy/docker/compose.yaml --env-file deploy/docker/.env --profile a up -d --build
+#   (profile b on machine b, c on machine c)
+#
+# Every process loads the same generated config (python -m dfl.deploy.multi), so all hash the same.
+x-common: &common
+  build: {context: ../.., dockerfile: deploy/docker/Dockerfile}
+  image: dfl:latest
+  network_mode: host
+  cap_add: [NET_ADMIN]
+  volumes: ["${DATA_DIR:-../../datasets}:/app/datasets", "${RUNS_DIR:-../../runs}:/app/runs"]
+  environment:
+    DFL_DATA: /app/datasets
+services:
+  shards:                        # one-shot: write this machine's clients' data shards
+    <<: *common
+    profiles: [a, b, c]
+    command: python -m dfl.data.shards --config ${DEPLOY_CONFIG}
+  blob1:
+    <<: *common
+    profiles: [a]
+    command: python -m dfl.blobstore.service --port 7100 --root runs/_procs/${RUN_NAME}/blobs/b1 --peers ${HOST_B}:7100
+  blob2:
+    <<: *common
+    profiles: [b]
+    command: python -m dfl.blobstore.service --port 7100 --root runs/_procs/${RUN_NAME}/blobs/b2 --peers ${HOST_A}:7100
+  coord-r0:
+    <<: *common
+    profiles: [a]
+    restart: on-failure          # a replica that crashes (or hits a failpoint) restarts from disk
+    command: python -m dfl.coordinator.server --config ${DEPLOY_CONFIG} --node-id r0 --run-dir runs/${RUN_NAME}
+  coord-r1:
+    <<: *common
+    profiles: [b]
+    restart: on-failure
+    command: python -m dfl.coordinator.server --config ${DEPLOY_CONFIG} --node-id r1 --run-dir runs/${RUN_NAME}
+  coord-r2:
+    <<: *common
+    profiles: [c]
+    restart: on-failure
+    command: python -m dfl.coordinator.server --config ${DEPLOY_CONFIG} --node-id r2 --run-dir runs/${RUN_NAME}
+  client0:
+    <<: *common
+    profiles: [a]
+    depends_on: {shards: {condition: service_completed_successfully}}
+    command: python -m dfl.client.node --config ${DEPLOY_CONFIG} --index 0
+  client1:
+    <<: *common
+    profiles: [a]
+    depends_on: {shards: {condition: service_completed_successfully}}
+    command: python -m dfl.client.node --config ${DEPLOY_CONFIG} --index 1
+  client2:
+    <<: *common
+    profiles: [b]
+    depends_on: {shards: {condition: service_completed_successfully}}
+    command: python -m dfl.client.node --config ${DEPLOY_CONFIG} --index 2
+  client3:
+    <<: *common
+    profiles: [b]
+    depends_on: {shards: {condition: service_completed_successfully}}
+    command: python -m dfl.client.node --config ${DEPLOY_CONFIG} --index 3
+  client4:
+    <<: *common
+    profiles: [c]
+    depends_on: {shards: {condition: service_completed_successfully}}
+    command: python -m dfl.client.node --config ${DEPLOY_CONFIG} --index 4

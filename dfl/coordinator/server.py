@@ -49,7 +49,7 @@ from dfl.plugins.selectors import SELECTORS
 from dfl.proto import fl_pb2 as pb
 from dfl.proto import fl_pb2_grpc as rpc
 from dfl.runs import Run
-from dfl.workloads import server_workload
+from dfl.workloads import expected_weight, server_workload
 
 log = logging.getLogger("dfl.coord")
 GRPC_OPTIONS = [("grpc.max_send_message_length", 64 << 20), ("grpc.max_receive_message_length", 64 << 20)]
@@ -109,6 +109,9 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
 
         set_global_determinism(self.seed)
         self.trainer, self.x_test, self.y_test, self.split_digest = server_workload(cfg)
+        self.async_mode = bool(cfg["async"]["enabled"])
+        if self.async_mode and cfg["secagg"]["enabled"]:
+            raise ValueError("async FedBuff needs a synchronous cohort for SecAgg; use plain mode")
         self.asr_set = None
         attack = (build_attack(cfg["attack"], int(cfg["clients"]["n"]), 1, int(self.y_test.max()) + 1)
                   if self.x_test is not None else None)
@@ -249,6 +252,10 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
                 if track:
                     track.late.add(f"{req.client_id}@{req.fence.round_id}")
                 return ack(pb.REJECTED_LATE, "round closed or deadline passed")
+            if self.async_mode and len(r.accepted) >= self.k and req.client_id not in r.accepted:
+                # The buffer is full: the leader may already have taken its snapshot, so anything
+                # more would be logged but not aggregated. The client resubmits to the next round.
+                return ack(pb.REJECTED_LATE, "buffer full; submit to the next round")
             if req.client_id not in r.cohort:
                 return ack(pb.REJECTED_NOT_IN_COHORT)
             if r.secagg:
@@ -260,7 +267,12 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
                 if prev.update_hash == req.update_hash:
                     return ack(pb.DUPLICATE)
                 return ack(pb.REJECTED_CONFLICT, "different update already accepted this round")
-            expected_w = self._expected_weight(req.n_samples, r.secagg)
+            staleness = 0
+            if self.async_mode:  # FedBuff: an update trained on an older model counts for less
+                if req.base_round > r.round_id:
+                    return ack(pb.REJECTED_CONFLICT, f"base round {req.base_round} > open round {r.round_id}")
+                staleness = r.round_id - int(req.base_round)
+            expected_w = self._expected_weight(req.n_samples, r.secagg, staleness)
             if abs(req.weight - expected_w) > 1e-9:
                 return ack(pb.REJECTED_CONFLICT, f"weight {req.weight} != policy {expected_w}")
             try:
@@ -272,15 +284,17 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             self._failpoint("collecting", r.round_id)
             if track:
                 track.arrivals[req.client_id] = time.monotonic() - track.opened_at
-                if self.dcfg["early_close"] and len(r.accepted) == len(self._expected_inputs(r)):
+                if self.async_mode and len(r.accepted) >= self.k:  # the buffer is full
+                    track.all_in.set()
+                elif self.dcfg["early_close"] and len(r.accepted) == len(self._expected_inputs(r)):
                     track.all_in.set()
             return ack(pb.ACCEPTED)
 
-    def _expected_weight(self, n_samples: int, secagg: bool) -> float:
+    def _expected_weight(self, n_samples: int, secagg: bool, staleness: int = 0) -> float:
         """The aggregation weight a client must report. Under SecAgg it is scaled to <= 1 so
-        that w * delta stays inside the fixed-point range of a masked group sum."""
-        w = float(n_samples) if self.cfg["aggregation"]["weighting"] == "samples" else 1.0
-        return w / float(self.cfg["secagg"]["weight_ref"]) if secagg else w
+        that w * delta stays inside the fixed-point range of a masked group sum. Async (FedBuff)
+        divides by sqrt(1 + staleness); clients compute the same expression, so floats match."""
+        return expected_weight(self.cfg, n_samples, secagg, staleness)
 
     @staticmethod
     def _expected_inputs(r: RoundState) -> set[str]:
@@ -306,10 +320,11 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
                 await asyncio.sleep(0.05)
                 continue
             self._event("became_leader", committed=self.sm.committed_rounds)
+            self.lead_started = time.monotonic()
             log.info("%s is leader (term %d), committed %d", self.node_id, self.rlog.term,
                      self.sm.committed_rounds)
             try:
-                await self._drive()
+                await self._drive_while_leader()
             except NotLeader:
                 self._event("lost_leadership")
                 log.warning("%s lost leadership", self.node_id)
@@ -417,17 +432,60 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(event.wait(), timeout)
 
+    async def _drive_while_leader(self) -> None:
+        """Drive rounds, but stop the moment Raft steps this node down. Otherwise a deposed leader
+        would sit in a collection window until its next proposal fails, still answering clients,
+        while the new leader waits for them. Cancelling is safe: the round's state is in the log
+        and the next leader resumes it from there."""
+        drive = asyncio.create_task(self._drive())
+
+        async def watch() -> None:
+            while self.rlog.is_leader:
+                await asyncio.sleep(0.05)
+
+        watcher = asyncio.create_task(watch())
+        done, _ = await asyncio.wait({drive, watcher}, return_when=asyncio.FIRST_COMPLETED)
+        if drive in done:
+            watcher.cancel()
+            drive.result()  # re-raises NotLeader or any other failure
+            return
+        drive.cancel()
+        with contextlib.suppress(asyncio.CancelledError, NotLeader):
+            await drive
+        raise NotLeader(self.rlog.leader_hint)
+
+    async def _await_rejoin(self) -> None:
+        """Clients learn about a new leader only when their stream to the old one breaks, and
+        re-join it a little later. Early in a leader's tenure (at most 2 * dead_after), wait for the
+        clients that contributed to the last committed round, so a leader change by itself neither
+        shrinks nor empties the next cohort."""
+        done = [r for r in self.sm.rounds.values() if r.phase == Phase.COMMITTED]
+        if not done:
+            return
+        expected = set(max(done, key=lambda r: r.round_id).accepted)
+        dead_after = float(self.dcfg["dead_after_s"])
+        end = getattr(self, "lead_started", 0.0) + 2 * dead_after
+        while time.monotonic() < end:
+            now = time.monotonic()
+            if expected <= {c.client_id for c in self.clients.values() if now - c.last_seen < dead_after}:
+                return
+            await asyncio.sleep(0.1)
+
     async def _one_round(self, model, base_hash):
         cfg = self.cfg
+        await self._await_rejoin()
         r_id = self.sm.next_round_id
         now = time.monotonic()
         dead_after = float(self.dcfg["dead_after_s"])
         infos = [ClientInfo(c.client_id, c.n_samples, alive=now - c.last_seen < dead_after)
                  for c in self.clients.values()]
-        size = cohort_size(cfg["round"], sum(i.alive for i in infos))
-        cohort = self.selector.select(infos, size, rng(self.seed, "select", r_id))
-
-        T = self.policy.deadline()
+        if self.async_mode:  # every live client trains continuously; the round is a buffer
+            cohort = sorted(i.client_id for i in infos if i.alive)
+            T = float(cfg["async"]["max_wait_s"])
+        else:
+            size = cohort_size(cfg["round"], sum(i.alive for i in infos))
+            cohort = self.selector.select(infos, size, rng(self.seed, "select", r_id))
+            T = self.policy.deadline()
         secagg = bool(cfg["secagg"]["enabled"])
         groups = secagg_groups_for(cfg, cohort, self.seed, r_id) if secagg else []
         self._failpoint("before_open", r_id)

@@ -1,0 +1,12 @@
+# Shared settings for the live demo acts: the McMahan CNN on label-skewed MNIST, starting from a
+# pre-trained checkpoint (python -m dfl.demo prepare) so nothing waits on convergence. Clients
+# train on CPU with a capped number of local steps, so a round takes seconds.
+base: ../spec_base.yaml
+rounds: 6
+split: {kind: dirichlet, alpha: 0.5}
+train: {local_epochs: 1, max_local_steps: 60}
+round:
+  min_participants: 3
+  deadline: {policy: fixed, fixed_s: 15.0}
+init: {model_path: datasets/checkpoints/demo_mnist_cnn.safetensors}
+deploy: {client_device: cpu}

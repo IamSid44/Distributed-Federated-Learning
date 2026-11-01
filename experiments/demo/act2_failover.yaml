@@ -1,0 +1,10 @@
+# Act 2 (2 min): kill the Raft leader mid-aggregation. The dashboard shows the election; the new
+# leader recomputes the aggregate from the logged inputs (C3: same result hash), and every update
+# still counts exactly once (C2; resubmissions come back DUPLICATE).
+name: act2_failover
+config: experiments/demo/base.yaml
+overrides: [name=demo_act2, rounds=5]
+replicas: 3
+steps:
+  - at: {round: 2, phase: after_aggregated}
+    do: {kill: coordinator-leader}

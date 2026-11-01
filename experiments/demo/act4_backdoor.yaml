@@ -1,0 +1,10 @@
+# Act 4 (2 min, part 1): 3 of 20 clients inject a backdoor trigger. Plain FedAvg: triggered inputs
+# flip to the target class (ASR on the dashboard climbs) while clean accuracy looks fine.
+name: act4_backdoor
+config: experiments/demo/base.yaml
+overrides: [name=demo_act4_fedavg, clients.n=20, round.min_participants=10, train.model=small_cnn,
+            init.model_path=datasets/checkpoints/demo_small_cnn.safetensors, rounds=6]
+replicas: 3
+steps:
+  - at: {round: 0}
+    do: {byzantine: {clients: [3, 7, 12], attack: backdoor, params: {boost: 3.0}}}

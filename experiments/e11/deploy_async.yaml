@@ -1,0 +1,7 @@
+# Async FedBuff: every client trains continuously; a server step every 5 arrivals (about the same
+# number of client updates as 15 sync rounds of 10).
+base: deploy_base.yaml
+name: e11dep_async
+rounds: 30
+round: {min_participants: 5}
+async: {enabled: true, buffer: 5, max_wait_s: 120.0}

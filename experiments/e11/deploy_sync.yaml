@@ -1,0 +1,7 @@
+# Sync FedAvg: all 10 clients each round, the round waits for its slowest member.
+base: deploy_base.yaml
+name: e11dep_sync
+rounds: 15
+round:
+  min_participants: 10
+  deadline: {policy: fixed, fixed_s: 120.0}

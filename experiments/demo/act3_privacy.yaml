@@ -1,0 +1,11 @@
+# Act 3 (3 min): the server is the threat. Show figures/e9_inversion.png (a plain FedSGD update
+# inverts to the digit, a DP-noised one to mush, a SecAgg sum still leaks at one SGD step from
+# init). Then SecAgg on, and the leader is killed during unmasking: C7 (no client reveals both
+# share types) and C9 (survivors committed before any unmask request) stay green.
+name: act3_privacy
+config: experiments/demo/base.yaml
+overrides: [name=demo_act3, rounds=4, secagg.enabled=true, round.deadline.fixed_s=25.0]
+replicas: 3
+steps:
+  - at: {round: 1, phase: unmasking}
+    do: {kill: coordinator-leader}

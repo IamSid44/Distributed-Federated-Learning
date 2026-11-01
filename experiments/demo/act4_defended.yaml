@@ -1,0 +1,13 @@
+# Act 4 (part 2): the same attack against grouped robust aggregation: SecAgg groups of 2, then
+# the coordinate median across group means. ASR stays low, clean accuracy holds. (Where it breaks:
+# the adaptive attacker and larger groups, E6 and E8.)
+name: act4_defended
+config: experiments/demo/base.yaml
+overrides: [name=demo_act4_median, clients.n=20, round.min_participants=10, train.model=small_cnn,
+            init.model_path=datasets/checkpoints/demo_small_cnn.safetensors, rounds=6,
+            secagg.enabled=true, secagg.group_size=2, aggregation.aggregator=median,
+            round.deadline.fixed_s=30.0]
+replicas: 3
+steps:
+  - at: {round: 0}
+    do: {byzantine: {clients: [3, 7, 12], attack: backdoor, params: {boost: 3.0}}}

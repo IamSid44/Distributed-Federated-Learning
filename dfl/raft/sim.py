@@ -50,6 +50,7 @@ class SimConfig:
     propose_every_ms: tuple[int, int] = (5, 60)
     crash_leader: bool = False       # crash the current leader rather than a random node
     max_batch: int = 64              # entries per AppendEntries; small values expose more interleavings
+    check_quorum: bool = True        # deployment default; half the random profiles turn it off
     randomize: bool = True           # draw a fault profile per seed (see Cluster.__init__)
 
 
@@ -111,12 +112,15 @@ class Cluster:
             down_ms=(5, r.randint(50, 1500)),
             partition_every_ms=(200, r.randint(800, 5000)),
             partition_len_ms=(50, r.randint(200, 2500)),
+            # CheckQuorum damps leader churn, and churn is what exposes some bugs, so half the
+            # seeds run classic Raft. Drawn last, so the other per-seed draws are unchanged.
+            check_quorum=r.random() < 0.5,
         )
 
     # ------------------------------------------------------------------ plumbing
     def _boot(self, nid: str) -> None:
         self.nodes[nid] = RaftCore(nid, self.ids, self.storage[nid], random.Random(self.rng.random()),
-                                   RaftConfig(max_batch=self.sc.max_batch))
+                                   RaftConfig(max_batch=self.sc.max_batch, check_quorum=self.sc.check_quorum))
         self.applied_upto[nid] = 0  # volatile: a restarted node re-applies from the start
 
     def _push(self, t: int, kind: str, *data) -> None:

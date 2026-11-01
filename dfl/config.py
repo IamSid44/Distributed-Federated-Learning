@@ -105,7 +105,9 @@ DEFAULTS: dict[str, Any] = {
         "unmask_timeout_s": 10.0,
     },
     # Asynchronous FedBuff (WS5, emulation, plain mode only); `rounds` then counts server steps.
-    "async": {"enabled": False, "concurrency": 10, "buffer": 10},
+    # In deployment every live client trains back to back and a round closes once `buffer` updates
+    # are in (or after max_wait_s); weights are n_k / sqrt(1 + staleness).
+    "async": {"enabled": False, "concurrency": 10, "buffer": 10, "max_wait_s": 120.0},
     # Differential privacy (WS4, emulation): see dfl.plugins.transforms for the modes.
     "dp": {
         "mode": "off",               # off | clip | central | distributed

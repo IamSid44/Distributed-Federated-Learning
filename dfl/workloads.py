@@ -19,6 +19,15 @@ from dfl.data.split import client_id
 from dfl.interfaces import RoundContext, Shard, Trainer, Vector
 
 
+def expected_weight(cfg: dict, n_samples: int, secagg: bool, staleness: int = 0) -> float:
+    """The aggregation weight a client reports and the coordinator checks (same expression on both
+    sides, so the floats agree exactly)."""
+    w = float(n_samples) if cfg["aggregation"]["weighting"] == "samples" else 1.0
+    if secagg:
+        w = w / float(cfg["secagg"]["weight_ref"])
+    return w / math.sqrt(1.0 + staleness) if staleness else w
+
+
 def is_fedlora(cfg: dict) -> bool:
     return cfg.get("workload", "vision") == "fedlora"
 

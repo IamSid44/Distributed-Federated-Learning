@@ -146,6 +146,7 @@ message SubmitUpdateRequest {
   bytes signature = 7;         // reserved
   uint64 bytes_down = 8;       // this round: model blob fetched by the client
   uint64 bytes_up = 9;         // this round: update blob uploaded by the client
+  uint64 base_round = 10;      // async (FedBuff): the round whose model the update was trained from
 }
 
 message SubmitAck {

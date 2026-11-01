@@ -42,7 +42,7 @@ from dfl.plugins.attacks import NEEDS_BENIGN_STATS, build_attack, malicious_indi
 from dfl.proto import fl_pb2 as pb
 from dfl.proto import fl_pb2_grpc as rpc
 from dfl.secagg.protocol import RevealRefused, RevealStore, SecAggAbort, SecAggClient, quantize
-from dfl.workloads import client_workload
+from dfl.workloads import client_workload, expected_weight
 
 log = logging.getLogger("dfl.client")
 RETRYABLE = {grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED}
@@ -87,11 +87,21 @@ class ClientNode:
         st = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
         self.highest_term = int(st.get("highest_term", 0))
         self.busy: set[int] = set()
+        # Async (FedBuff): train back to back on the newest model, submit to the newest round.
+        self.async_mode = bool(cfg["async"]["enabled"])
+        self._latest_rs: pb.RoundStart | None = None
+        self._new_round = asyncio.Event()
+        self._async_task: asyncio.Task | None = None
         # One round at a time: the trainer owns a single model object.
         self.round_lock = asyncio.Lock()
         self.newest_round = -1          # highest round id announced by the leader
         # round_id -> submission with no definite answer yet (lost reply, NOT_LEADER, failover)
         self.unacked: dict[int, pb.SubmitUpdateRequest] = {}
+        # Every submission of a round that has not closed yet, ACCEPTED ones included: an
+        # acceptance is final only once the round commits. If the leader that accepted it dies
+        # before its log entry commits, the next leader resumes the round without it, so the
+        # update is offered again (the leader answers DUPLICATE if it did survive).
+        self.sent: dict[int, pb.SubmitUpdateRequest] = {}
         self.abandon_stale = bool(self.dcfg.get("abandon_stale", False))
         # Secure aggregation: per-round protocol state, and the persistent reveal record (C7).
         self.sa: dict[int, SecAggClient] = {}
@@ -172,7 +182,8 @@ class ClientNode:
             self.stub = rpc.CoordinatorStub(ch)
             log.info("%s joined (n=%d, term=%d)", self.cid, len(self.shard), reply.term)
             self._event(kind="joined", term=reply.term)
-            for req in list(self.unacked.values()):  # submissions whose fate we never learned
+            pending = {**self.sent, **self.unacked}  # open rounds whose fate is not final
+            for req in pending.values():
                 asyncio.create_task(self._submit(req, resubmit=True))
             hb = asyncio.create_task(self._heartbeats())
             finished = False
@@ -213,14 +224,22 @@ class ClientNode:
         if kind == "round_start":
             self.newest_round = max(self.newest_round, msg.fence.round_id)
             r = msg.fence.round_id
-            if self.cid in msg.cohort and r not in self.busy:
+            for old_r in [k for k in self.sent if k < r]:  # a newer round opened: those closed
+                self.sent.pop(old_r, None)
+            if self.async_mode:
+                if self._latest_rs is None or r >= self._latest_rs.fence.round_id:
+                    self._latest_rs = msg
+                    self._new_round.set()
+                if self._async_task is None or self._async_task.done():
+                    self._async_task = asyncio.create_task(self._async_loop())
+            elif self.cid in msg.cohort and r not in self.busy:
                 self.busy.add(r)
                 asyncio.create_task(self._do_round(msg))
-            elif r in self.unacked:
+            elif r in self.unacked or r in self.sent:
                 # A new leader re-announced a round we already trained for: resubmit the same
                 # update under the new fence. The leader answers ACCEPTED or DUPLICATE, never
                 # counts it twice.
-                old = self.unacked[r]
+                old = self.unacked.get(r) or self.sent[r]
                 req = pb.SubmitUpdateRequest()
                 req.CopyFrom(old)
                 req.fence.CopyFrom(msg.fence)
@@ -231,6 +250,9 @@ class ClientNode:
             asyncio.create_task(self._sa_submit(msg))
         elif kind == "unmask_request":
             asyncio.create_task(self._sa_unmask(msg))
+        elif kind == "round_committed":
+            for old_r in [k for k in self.sent if k <= msg.fence.round_id]:
+                self.sent.pop(old_r, None)
         elif kind == "finished":
             log.info("%s: training finished after %d rounds", self.cid, msg.committed_rounds)
             return True
@@ -257,6 +279,46 @@ class ClientNode:
                     self.sa_trained[r].cancel()
                 return
             await self._train_and_submit(rs)
+
+    async def _async_loop(self) -> None:
+        """FedBuff client: train on the newest model, submit to the newest open round with weight
+        n_k / sqrt(1 + staleness), then start again as soon as a newer model exists."""
+        while True:
+            rs = self._latest_rs
+            b = rs.fence.round_id
+            t0 = time.monotonic()
+            model_bytes = await asyncio.to_thread(self.blobs.get, rs.model_hash)
+            model = bytes_to_vector(model_bytes, self.device)
+            ctx = RoundContext(b, self.seed, model, self.cfg, client_id=self.cid, n_samples=len(self.shard))
+            t_train = time.monotonic()
+            delta, n_k, loss = await asyncio.to_thread(self.trainer.train, model, self.shard, ctx)
+            train_s = time.monotonic() - t_train
+            if self.slowdown > 1.0:
+                await asyncio.sleep((self.slowdown - 1.0) * train_s)
+            data = vector_to_bytes(delta.cpu())
+            update_hash, replicas = await asyncio.to_thread(self.blobs.put, data, "update")
+            while True:
+                cur = self._latest_rs
+                tau = cur.fence.round_id - b
+                req = pb.SubmitUpdateRequest(
+                    fence=cur.fence, client_id=self.cid, update_hash=update_hash, n_samples=n_k,
+                    weight=expected_weight(self.cfg, n_k, False, tau), base_round=b,
+                    bytes_down=len(model_bytes), bytes_up=len(data))
+                self._new_round.clear()
+                status = await self._submit(req)
+                if status != "REJECTED_LATE":
+                    break
+                if self._latest_rs.fence.round_id == cur.fence.round_id:
+                    await self._new_round.wait()  # that round just closed: wait for the next one
+            self._event(kind="round", round_id=cur.fence.round_id, base_round=b, staleness=tau, status=status,
+                        update_hash=update_hash, n=n_k, loss=loss, train_s=train_s,
+                        total_s=time.monotonic() - t0, replicas=replicas, bytes_down=len(model_bytes),
+                        bytes_up=len(data))
+            log.info("%s async: trained on round %d, submitted to %d (staleness %d): %s", self.cid, b,
+                     cur.fence.round_id, tau, status)
+            while self._latest_rs.fence.round_id <= b:  # nothing newer to train on yet
+                self._new_round.clear()
+                await self._new_round.wait()
 
     async def _train_and_submit(self, rs: pb.RoundStart) -> None:
         r = rs.fence.round_id
@@ -406,6 +468,7 @@ class ClientNode:
         client has found the new leader."""
         r = req.fence.round_id
         self.unacked[r] = req
+        self.sent[r] = req
         try:
             ack = await self._call("SubmitUpdate", req)
             status = pb.Status.Name(ack.ack.status)
