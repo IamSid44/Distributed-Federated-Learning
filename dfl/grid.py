@@ -19,7 +19,8 @@ Grid file:
 
 An axis value maps to a dict of dotted overrides; a value of `null` means "no overrides".
 A run is skipped when runs/ already holds a finished run with the same name and seed, so an
-interrupted grid resumes where it stopped.
+interrupted grid resumes where it stopped. Several processes can work through one grid at once:
+each run is claimed with an exclusive file in runs/_claims/ before it starts.
 """
 
 from __future__ import annotations
@@ -28,6 +29,7 @@ import argparse
 import importlib
 import itertools
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -92,11 +94,21 @@ def main(argv: list[str] | None = None) -> None:
     todo = [(n, ov, s) for n, ov, in runs for s in seeds if not finished(n, s)]
     print(f"{len(runs) * len(seeds)} runs in grid, {len(todo)} still to do", flush=True)
     failures = []
+    claims = RUNS_ROOT / "_claims"
+    claims.mkdir(parents=True, exist_ok=True)
     for i, (name, ov, seed) in enumerate(todo, 1):
-        print(f"[{i}/{len(todo)}] {name} seed={seed}", flush=True)
         if a.dry_run:
+            print(f"[{i}/{len(todo)}] {name} seed={seed}", flush=True)
             print("   ", " ".join(ov))
             continue
+        claim = claims / f"{name}_s{seed}"
+        try:  # another process of the same grid may already be on it
+            os.close(os.open(claim, os.O_CREAT | os.O_EXCL | os.O_WRONLY))
+        except FileExistsError:
+            continue
+        if finished(name, seed):
+            continue
+        print(f"[{i}/{len(todo)}] {name} seed={seed}", flush=True)
         argv = ["--config", base, "--quiet", f"name={name}", f"seed={seed}", *ov]
         try:
             if grid.get("isolate"):
@@ -110,6 +122,7 @@ def main(argv: list[str] | None = None) -> None:
             import traceback
 
             traceback.print_exc()
+            claim.unlink(missing_ok=True)  # free it for a retry
             failures.append(f"{name} seed={seed}")
             print(f"   FAILED: {name} seed={seed} (continuing)", flush=True)
     if failures:
