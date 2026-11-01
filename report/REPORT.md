@@ -295,11 +295,18 @@ to the emulated one**: E0's guarantee holds for LLM fine-tuning too.
 them 2–5× slower, the same budget of about 600 client updates. Sync FedAvg waiting for its
 cohort takes 33 s (simulated) to reach 98%; over-selection (13 picked, first 10 kept) 23 s;
 FedBuff 17 s with a buffer of 10 and 11 s with a buffer of 5, at equal final accuracy (99.1%).
-Updates arrive with staleness mostly 0–2 and are weighted by 1/√(1 + τ). FedBuff also runs in the
-deployment (every live client trains continuously; a round closes when the buffer is full; the
-coordinator checks each weight from the update's logged base round, so C3 stays exact).
-[pending: deployed wall-clock comparison, `figures/e11_deploy.png`.] It is plain mode only:
-SecAgg needs a synchronous cohort, which the configuration validator enforces.
+Updates arrive with staleness mostly 0–2 and are scaled by 1/√(1 + τ).
+
+FedBuff also runs in the deployment: every live client trains continuously on the newest model,
+a round closes as soon as its buffer is full, and later arrivals are told to resubmit to the next
+round, so the log never holds an input the aggregate missed (C3). With 10 client processes, 4 of
+them 2–5× slower, and the same 150 client updates, **async reaches the same 98.3% as sync in a
+third of the wall clock** (57 s vs 177 s; 98% at 41 s vs 156 s; ![](../figures/e11_deploy.png)),
+with every checker green. One design detail mattered: the staleness discount must scale the
+*update*, not its aggregation weight. Our first version put it in the weight, and the weighted
+average divided it back out whenever the whole buffer was stale, which made accuracy oscillate by
+±3%. FedBuff is plain mode only: SecAgg needs a synchronous cohort, which the configuration
+validator enforces.
 
 **E12: unlearning a client** (![](../figures/e12_unlearning.png)). The client to forget holds
 canaries (noise images with random labels) and joins at round 10 of 30. Membership inference on

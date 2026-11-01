@@ -11,7 +11,7 @@ from dfl.config import load_config
 from dfl.gossip import graphs
 from dfl.gossip.swim import Swim
 from dfl.plugins.compression import Compressor
-from dfl.workloads import expected_weight
+from dfl.workloads import expected_weight, staleness_scale
 
 
 # ---------------------------------------------------------------- compression (WS7)
@@ -111,10 +111,10 @@ def test_fault_proxy_delays_and_partitions():
 
 
 # ---------------------------------------------------------------- async weights and the mode matrix
-def test_async_weight_discounts_staleness_identically_on_both_sides():
+def test_fedbuff_discounts_the_update_not_its_weight():
     cfg = load_config(None, [])
-    assert expected_weight(cfg, 600, False, 0) == 600.0
-    assert expected_weight(cfg, 600, False, 3) == 600.0 / math.sqrt(4.0)
+    assert expected_weight(cfg, 600, False) == 600.0
+    assert staleness_scale(0) == 1.0 and staleness_scale(3) == 1.0 / math.sqrt(4.0)
 
 
 @pytest.mark.parametrize("bad", [

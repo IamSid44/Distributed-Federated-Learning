@@ -267,12 +267,9 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
                 if prev.update_hash == req.update_hash:
                     return ack(pb.DUPLICATE)
                 return ack(pb.REJECTED_CONFLICT, "different update already accepted this round")
-            staleness = 0
-            if self.async_mode:  # FedBuff: an update trained on an older model counts for less
-                if req.base_round > r.round_id:
-                    return ack(pb.REJECTED_CONFLICT, f"base round {req.base_round} > open round {r.round_id}")
-                staleness = r.round_id - int(req.base_round)
-            expected_w = self._expected_weight(req.n_samples, r.secagg, staleness)
+            if self.async_mode and req.base_round > r.round_id:  # FedBuff: the client scales by staleness
+                return ack(pb.REJECTED_CONFLICT, f"base round {req.base_round} > open round {r.round_id}")
+            expected_w = self._expected_weight(req.n_samples, r.secagg)
             if abs(req.weight - expected_w) > 1e-9:
                 return ack(pb.REJECTED_CONFLICT, f"weight {req.weight} != policy {expected_w}")
             try:
@@ -290,11 +287,10 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
                     track.all_in.set()
             return ack(pb.ACCEPTED)
 
-    def _expected_weight(self, n_samples: int, secagg: bool, staleness: int = 0) -> float:
+    def _expected_weight(self, n_samples: int, secagg: bool) -> float:
         """The aggregation weight a client must report. Under SecAgg it is scaled to <= 1 so
-        that w * delta stays inside the fixed-point range of a masked group sum. Async (FedBuff)
-        divides by sqrt(1 + staleness); clients compute the same expression, so floats match."""
-        return expected_weight(self.cfg, n_samples, secagg, staleness)
+        that w * delta stays inside the fixed-point range of a masked group sum."""
+        return expected_weight(self.cfg, n_samples, secagg)
 
     @staticmethod
     def _expected_inputs(r: RoundState) -> set[str]:

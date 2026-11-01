@@ -42,7 +42,7 @@ from dfl.plugins.attacks import NEEDS_BENIGN_STATS, build_attack, malicious_indi
 from dfl.proto import fl_pb2 as pb
 from dfl.proto import fl_pb2_grpc as rpc
 from dfl.secagg.protocol import RevealRefused, RevealStore, SecAggAbort, SecAggClient, quantize
-from dfl.workloads import client_workload, expected_weight
+from dfl.workloads import client_workload, expected_weight, staleness_scale
 
 log = logging.getLogger("dfl.client")
 RETRYABLE = {grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED}
@@ -281,8 +281,8 @@ class ClientNode:
             await self._train_and_submit(rs)
 
     async def _async_loop(self) -> None:
-        """FedBuff client: train on the newest model, submit to the newest open round with weight
-        n_k / sqrt(1 + staleness), then start again as soon as a newer model exists."""
+        """FedBuff client: train on the newest model, submit s(tau) * delta to the newest open round
+        (tau = rounds that closed while it trained), then start again once a newer model exists."""
         while True:
             rs = self._latest_rs
             b = rs.fence.round_id
@@ -295,15 +295,19 @@ class ClientNode:
             train_s = time.monotonic() - t_train
             if self.slowdown > 1.0:
                 await asyncio.sleep((self.slowdown - 1.0) * train_s)
-            data = vector_to_bytes(delta.cpu())
-            update_hash, replicas = await asyncio.to_thread(self.blobs.put, data, "update")
+            uploaded: dict[int, tuple[str, int, int]] = {}  # staleness -> blob of the scaled update
             while True:
                 cur = self._latest_rs
                 tau = cur.fence.round_id - b
+                if tau not in uploaded:
+                    data = vector_to_bytes((delta * staleness_scale(tau)).cpu())
+                    h, reps = await asyncio.to_thread(self.blobs.put, data, "update")
+                    uploaded[tau] = (h, reps, len(data))
+                update_hash, replicas, n_up = uploaded[tau]
                 req = pb.SubmitUpdateRequest(
                     fence=cur.fence, client_id=self.cid, update_hash=update_hash, n_samples=n_k,
-                    weight=expected_weight(self.cfg, n_k, False, tau), base_round=b,
-                    bytes_down=len(model_bytes), bytes_up=len(data))
+                    weight=expected_weight(self.cfg, n_k, False), base_round=b,
+                    bytes_down=len(model_bytes), bytes_up=n_up)
                 self._new_round.clear()
                 status = await self._submit(req)
                 if status != "REJECTED_LATE":
@@ -313,7 +317,7 @@ class ClientNode:
             self._event(kind="round", round_id=cur.fence.round_id, base_round=b, staleness=tau, status=status,
                         update_hash=update_hash, n=n_k, loss=loss, train_s=train_s,
                         total_s=time.monotonic() - t0, replicas=replicas, bytes_down=len(model_bytes),
-                        bytes_up=len(data))
+                        bytes_up=n_up)
             log.info("%s async: trained on round %d, submitted to %d (staleness %d): %s", self.cid, b,
                      cur.fence.round_id, tau, status)
             while self._latest_rs.fence.round_id <= b:  # nothing newer to train on yet
