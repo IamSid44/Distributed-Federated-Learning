@@ -1,0 +1,28 @@
+# E14 (WS6): consensus vs spectral gap across topologies, and what membership detection buys
+# when nodes crash. 16 nodes, Dirichlet(0.5), 40 rounds.
+#   python -m dfl.grid experiments/e14/grid.yaml
+base: base.yaml
+runner: dfl.gossip.run
+name: e14
+seeds: [0, 1, 2]
+fixed:
+  rounds: 40
+axes:
+  topology:
+    ring: {gossip.topology: ring}
+    torus: {gossip.topology: torus}
+    rr4: {gossip.topology: random_regular, gossip.degree: 4}
+    complete: {gossip.topology: complete}
+  faults:
+    nofault: null
+extra_axes:
+  faults:
+    crash_swim: {gossip.churn: {2: 15, 7: 15, 12: 15}, gossip.detector: swim}
+    crash_oracle: {gossip.churn: {2: 15, 7: 15, 12: 15}, gossip.detector: oracle}
+    crash_none: {gossip.churn: {2: 15, 7: 15, 12: 15}, gossip.detector: none}
+    crash_swim_loss5: {gossip.churn: {2: 15, 7: 15, 12: 15}, gossip.detector: swim, gossip.swim: {loss: 0.05}}
+extra:
+  - {topology: torus, faults: crash_swim}
+  - {topology: torus, faults: crash_oracle}
+  - {topology: torus, faults: crash_none}
+  - {topology: torus, faults: crash_swim_loss5}

@@ -1,0 +1,15 @@
+# E14 (WS6, gossip; our addition beyond the spec's E0 to E12): D-PSGD on 16 nodes, no server.
+base: ../spec_base.yaml
+name: e14
+clients: {n: 16}
+rounds: 60
+split: {kind: dirichlet, alpha: 0.5}
+train: {model: small_cnn, local_epochs: 1, lr: 0.05}
+eval: {every: 3}
+gossip:
+  topology: torus
+  degree: 4
+  round_s: 2.0
+  detector: swim
+  churn: {}
+  swim: {period: 1.0, timeout: 0.2, k: 3, loss: 0.0}

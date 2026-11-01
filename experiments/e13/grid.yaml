@@ -1,0 +1,26 @@
+# E13 (WS7, compression; our addition beyond the spec's E0 to E12): bytes vs accuracy on the
+# uplink. The McMahan CNN (1.66M parameters), N = 10, K = 5 per round, Dirichlet(0.5) label skew,
+# 30 rounds, plain mode (top-k and QSGD do not compose with SecAgg).
+#   python -m dfl.grid experiments/e13/grid.yaml
+base: ../spec_base.yaml
+name: e13
+seeds: [0, 1, 2]
+fixed:
+  clients.n: 10
+  round.cohort_size: 5
+  round.min_participants: 5
+  rounds: 30
+  train.local_epochs: 1
+  split.kind: dirichlet
+  split.alpha: 0.5
+  eval.every: 2
+axes:
+  method:
+    none: {comm.compression: {kind: none}}
+    q8: {comm.compression: {kind: q8}}
+    qsgd16: {comm.compression: {kind: qsgd, levels: 16}}
+    qsgd4: {comm.compression: {kind: qsgd, levels: 4}}
+    topk10: {comm.compression: {kind: topk, frac: 0.1, error_feedback: true}}
+    topk1: {comm.compression: {kind: topk, frac: 0.01, error_feedback: true}}
+    topk01: {comm.compression: {kind: topk, frac: 0.001, error_feedback: true}}
+    topk1noef: {comm.compression: {kind: topk, frac: 0.01, error_feedback: false}}

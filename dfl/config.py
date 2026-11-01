@@ -72,7 +72,9 @@ DEFAULTS: dict[str, Any] = {
         "exclude": [],             # client indices never selected (retraining without them)
         "sa_drop_after_share": {}, # deployment, SecAgg: {client_index: round}; dies after sending shares
     },
-    "comm": {"bytes_per_param": 4},
+    # Uplink compression (WS7, plain mode): see dfl.plugins.compression.
+    "comm": {"bytes_per_param": 4,
+             "compression": {"kind": "none", "frac": 0.01, "levels": 16, "error_feedback": True}},
     "eval": {"every": 1},
     # Deployment mode: real processes over gRPC.
     "deploy": {
@@ -189,6 +191,23 @@ def validate(cfg: dict[str, Any]) -> None:
         raise ValueError("round.deadline.policy must be fixed or adaptive")
     if int(cfg["train"]["local_epochs"]) < 1:
         raise ValueError("train.local_epochs must be >= 1")
+    check_compatibility(cfg)
+
+
+def check_compatibility(cfg: dict[str, Any]) -> None:
+    """The mode x transform matrix (workflow section 16), enforced when a config is loaded."""
+    secagg = bool(cfg["secagg"]["enabled"])
+    asyn = bool(cfg["async"]["enabled"])
+    comp = cfg["comm"]["compression"]["kind"]
+    dp = cfg["dp"]["mode"]
+    if secagg and asyn:
+        raise ValueError("SecAgg needs a synchronous cohort: secagg and async do not compose")
+    if secagg and comp in ("topk", "qsgd"):
+        raise ValueError(f"{comp} compression is plain mode only: masked sums need dense fixed-point vectors")
+    if asyn and dp == "distributed":
+        raise ValueError("async FedBuff supports central DP only (no fixed cohort to size the noise for)")
+    if comp != "none" and dp == "distributed":
+        raise ValueError("compression after distributed DP noise is not supported; use central DP")
 
 
 def config_hash(cfg: dict[str, Any]) -> str:

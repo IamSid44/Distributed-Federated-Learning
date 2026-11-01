@@ -25,6 +25,7 @@ from dfl.data.split import Split, client_id, split_for_run
 from dfl.interfaces import ClientInfo, RoundContext, Shard, WeightedInput
 from dfl.plugins.aggregators import build_aggregator
 from dfl.plugins.attacks import build_attack, stamp_trigger
+from dfl.plugins.compression import Compressor
 from dfl.plugins.selectors import SELECTORS
 from dfl.plugins.trainers.sgd import SGDTrainer
 from dfl.plugins.transforms import Clip, StochasticQuantize, build_pipeline, dp_weight
@@ -97,6 +98,8 @@ class Federation:
         self.diverged = False
         self.stalled = False
         self.participants: set[str] = set()  # clients whose update entered a committed aggregate
+        self.compressor = Compressor(cfg["comm"]["compression"])
+        self._up_bytes: list[int] = []  # this round's compressed uploads
         # Called after every commit with (round_id, model before the round, inputs); E12 stores
         # checkpoints and client updates through this.
         self.observers: list = []
@@ -149,6 +152,9 @@ class Federation:
     def _client_input(self, cid: str, delta: torch.Tensor, n_k: int, ctx: RoundContext) -> WeightedInput:
         """The client's upload: the raw delta in plain mode, T(w * clip(delta)) in DP mode."""
         weighting = self.cfg["aggregation"]["weighting"]
+        if self.compressor.kind != "none":  # what the server reconstructs from the client's message
+            delta, nbytes = self.compressor.compress(delta, cid, self.seed, ctx.round_id)
+            self._up_bytes.append(nbytes)
         if self.pipeline is None:
             return WeightedInput(cid, delta, float(n_k) if weighting == "samples" else 1.0)
         w = dp_weight(n_k, self.cfg["dp"], weighting)
@@ -251,6 +257,12 @@ class Federation:
             inputs.append(self._client_input(cid, delta, n_k, ctx))
             losses.append(loss)
         row["update_norm_median"] = float(np.median(norms)) if norms else float("nan")
+        if self._up_bytes:  # compressed uplink: late uploads are counted at the round's mean size
+            n_up = len(uploaded)
+            new_up = int(sum(self._up_bytes) + (n_up - len(self._up_bytes)) * np.mean(self._up_bytes))
+            self.cum_bytes += new_up - row["bytes_up"]
+            row["bytes_up"], row["cum_bytes"] = new_up, self.cum_bytes
+            self._up_bytes = []
         if bad:  # attackers go last: the colluding ones read the honest updates' statistics
             honest = torch.stack([i.vector for i in inputs]) if inputs else None
             stats = {} if honest is None else {
