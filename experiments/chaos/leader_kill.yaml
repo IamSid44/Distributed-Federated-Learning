@@ -1,0 +1,15 @@
+# Kill the Raft leader (SIGKILL / TerminateProcess) as rounds 1 and 3 open; its agent restarts it
+# from disk 3 s later. Small enough for a laptop smoke run:
+#   python -m dfl.deploy.local --config experiments/e1/iid.yaml --replicas 3 rounds=4 clients.n=4 \
+#       --scenario experiments/chaos/leader_kill.yaml
+name: leader_kill
+seed: 1
+timeline:
+  - at_round: 1
+    action: kill
+    target: leader
+    restart_after: 3
+  - at_round: 3
+    action: kill
+    target: leader
+    restart_after: 3

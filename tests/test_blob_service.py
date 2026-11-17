@@ -40,3 +40,30 @@ def test_degraded_write_then_read_repair(two_nodes):
     s2.stop(0)                          # replica down
     sha, replicas = BlobClient(a1).put(b"update-bytes")
     assert replicas == 1                # flagged as degraded, not failed
+
+
+def test_restarted_node_re_replicates_degraded_write(tmp_path):
+    """Anti-entropy: a node that was down during a degraded write pulls it on restart."""
+    import time
+
+    from dfl.blobstore.store import BlobStore
+
+    p1, p2 = _free_port(), _free_port()
+    a1, a2 = f"127.0.0.1:{p1}", f"127.0.0.1:{p2}"
+    s1 = serve(p1, str(tmp_path / "b1"), [a2], block=False, anti_entropy_s=0)
+    s2 = serve(p2, str(tmp_path / "b2"), [a1], block=False, anti_entropy_s=0)
+    s2.stop(0)                                       # b2 goes down
+    sha, replicas = BlobClient(a1).put(b"written-while-b2-was-down")
+    assert replicas == 1
+    assert not BlobStore(tmp_path / "b2").has(sha)
+    s2 = serve(p2, str(tmp_path / "b2"), [a1], block=False, anti_entropy_s=60)  # restart from disk
+    try:
+        deadline = time.monotonic() + 10
+        while not BlobStore(tmp_path / "b2").has(sha) and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert BlobStore(tmp_path / "b2").get(sha) == b"written-while-b2-was-down"
+        assert BlobClient(a1).manifest() == [sha]
+    finally:
+        s2.service.stop.set()
+        s1.stop(0)
+        s2.stop(0)

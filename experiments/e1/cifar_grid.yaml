@@ -1,0 +1,17 @@
+# E1 (CIFAR-10): how close does FedAvg get to centralized training across splits?
+# N = 100 clients (500 samples each), cohort 20 per round, K = 14, E = 2, 300 rounds, 3 seeds.
+# The centralized reference is experiments/e1/cifar_centralized.yaml (run separately, matched epochs).
+#   python -m dfl.grid experiments/e1/cifar_grid.yaml
+#   python analysis/e1.py --tag cifar
+# Expected runtime: 15 runs x about 10 min sequential (20 clients x 32 steps x 300 rounds) on one
+# RTX PRO 6000, i.e. about 2.5 h; 3-5x less with emulation.batched. Target hardware: GPU cluster.
+base: ../cifar_base.yaml
+name: cifar_e1
+seeds: [0, 1, 2]
+axes:
+  split:
+    iid: {split.kind: iid}
+    dir1.0: {split.kind: dirichlet, split.alpha: 1.0}
+    dir0.5: {split.kind: dirichlet, split.alpha: 0.5}
+    dir0.1: {split.kind: dirichlet, split.alpha: 0.1}
+    2class: {split.kind: pathological, split.classes_per_client: 2}

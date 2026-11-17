@@ -11,6 +11,8 @@ E0  Do emulation and deployment agree? Same config and seed, once in-process and
     separate processes over gRPC; compare final model hashes and weights (analysis/e0.py).
 
 Finished runs (a run directory with meta.json) are skipped, so an interrupted batch resumes.
+Each run goes through dfl.deploy.local, i.e. plan -> node agent -> chaos proxies on every link
+(no rules set, so traffic is only relayed) -> merged run directory, the same path as a cluster run.
 """
 
 from __future__ import annotations

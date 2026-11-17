@@ -1,0 +1,219 @@
+# Experiment registry: python -m dfl.exp <ID> [--variant V] [--seeds ...] [--backend local|slurm] [--dry-run]
+#
+# experiment -> variants -> steps (run in order) + analysis scripts (run after the steps, local backend).
+# A step has a `kind` that picks the runner:
+#   grid         dfl.grid <grid> [--shard i/n]          emulation grid, resumable, shardable (SLURM array)
+#   gossip       dfl.grid --runner gossip <grid>        D-PSGD / CHOCO gossip grid (dfl.gossip.run.run_one)
+#   unlearning   dfl.grid --runner unlearning <grid>    E12 exact vs approximate unlearning
+#   configs      dfl.emulation.run --config <c> seed=S  single-config emulation runs, one per config x seed
+#   centralized  dfl.baselines.centralized              centralized baseline, one per seed
+#   fedlora      dfl.fedlora.run --grid <g> --index i   E10 federated LoRA (SLURM array, one entry per task)
+#                or --config <c>                        a single run (smoke)
+#   deploy       dfl.deploy.experiments e0|e5           real processes over gRPC on one machine
+#   deploy_chaos dfl.deploy.local / deploy.sbatch       one deployment per chaos scenario
+#   secagg_bench dfl.secagg.bench                       SecAgg / SecAgg+ / plain cost benchmark (E7)
+#   inversion    dfl.privacy.inversion seed=S           gradient inversion (E9)
+#   swim_sim     dfl.gossip.swim_sim --config <c>       SWIM discrete-event simulator
+#   raft_sim     dfl.raft.sim --seeds N                 Raft randomized simulation
+# `hardware: gpu|cpu` only picks the SLURM flags (gpu adds --gres=gpu:1; shards default 2 for gpu, 8 for cpu).
+# `seeds` (optional) are the step's default seeds when --seeds is not given; grids otherwise use their own.
+# Heavy steps (grids, E0/E5 reruns, big sims, LLMs) are for the cluster; --dry-run lists what would run.
+
+seeds: [0, 1, 2]
+
+experiments:
+  E0:
+    title: Emulation and deployment give identical models (same config and seed)
+    variants:
+      default:
+        hardware: cpu
+        steps:
+          - {kind: deploy, driver: e0}
+        analysis: [{script: analysis/e0.py}]
+
+  E1:
+    title: FedAvg vs centralized under label skew
+    variants:
+      mnist:
+        default: true
+        hardware: cpu
+        steps:
+          - kind: configs
+            configs: [experiments/e1/iid.yaml, experiments/e1/dir1.0.yaml, experiments/e1/dir0.5.yaml,
+                      experiments/e1/dir0.1.yaml, experiments/e1/2class.yaml]
+          - {kind: centralized, config: experiments/e1/centralized.yaml}
+        analysis: [{script: analysis/e1.py}]
+      cifar:
+        hardware: gpu
+        steps:
+          - {kind: grid, grid: experiments/e1/cifar_grid.yaml}
+          - {kind: centralized, config: experiments/e1/cifar_centralized.yaml}
+        analysis: [{script: analysis/e1.py, args: [--tag, cifar]}]
+      femnist:
+        hardware: gpu
+        steps:
+          - {kind: grid, grid: experiments/e1/femnist_grid.yaml}
+          - {kind: centralized, config: experiments/e1/femnist_centralized.yaml}
+        analysis: [{script: analysis/e1.py, args: [--tag, femnist]}]
+
+  E2:
+    title: Sample weighting and FedProx under skew
+    variants:
+      mnist: {default: true, hardware: cpu, steps: [{kind: grid, grid: experiments/e2/grid.yaml}],
+              analysis: [{script: analysis/e2.py}]}
+      cifar: {hardware: gpu, steps: [{kind: grid, grid: experiments/e2/cifar_grid.yaml}],
+              analysis: [{script: analysis/e2.py, args: [--tag, cifar]}]}
+
+  E3:
+    title: Local epochs versus rounds and bytes
+    variants:
+      mnist: {default: true, hardware: cpu, steps: [{kind: grid, grid: experiments/e3/grid.yaml}],
+              analysis: [{script: analysis/e3.py}]}
+      cifar: {hardware: gpu, steps: [{kind: grid, grid: experiments/e3/cifar_grid.yaml}],
+              analysis: [{script: analysis/e3.py, args: [--tag, cifar]}]}
+
+  E4:
+    title: Stragglers and crashes (simulated clock)
+    variants:
+      mnist: {default: true, hardware: cpu, steps: [{kind: grid, grid: experiments/e4/grid.yaml}],
+              analysis: [{script: analysis/e4.py}]}
+      cifar: {hardware: gpu, steps: [{kind: grid, grid: experiments/e4/cifar_grid.yaml}],
+              analysis: [{script: analysis/e4.py, args: [--tag, cifar]}]}
+
+  E5:
+    title: Leader failover in every round phase (failpoints), chaos scenarios and the 200-round integration run
+    variants:
+      failpoints:
+        default: true
+        hardware: cpu
+        steps:
+          - {kind: deploy, driver: e5}
+        analysis: [{script: analysis/e5.py}]
+      chaos:
+        hardware: cpu
+        steps:
+          - kind: deploy_chaos
+            config: experiments/e5/base.yaml
+            scenarios: [experiments/chaos/leader_kill.yaml, experiments/chaos/partition_leader.yaml,
+                        experiments/chaos/slow_links.yaml, experiments/chaos/client_churn.yaml]
+            overrides: ["rounds=10", "clients.n=8"]
+        analysis: [{script: analysis/e5.py}]
+      integration:   # the 200-round CIFAR run with SecAgg+ under mixed chaos (one job, 7 nodes)
+        hardware: cpu
+        steps:
+          - kind: deploy_chaos
+            config: experiments/cifar_base.yaml
+            scenarios: [experiments/chaos/mixed_200.yaml]
+            overrides: ["rounds=200", "secagg.enabled=true", "secagg.plus.enabled=true"]
+            nodes: 7
+            time: "12:00:00"
+        analysis: [{script: analysis/e5.py}]
+
+  E6:
+    title: Privacy vs robustness (grouped SecAgg + robust aggregators)
+    variants:
+      mnist: {default: true, hardware: cpu, steps: [{kind: grid, grid: experiments/e6/grid.yaml}],
+              analysis: [{script: analysis/e6.py}]}
+      cifar: {hardware: gpu, steps: [{kind: grid, grid: experiments/e6/cifar_grid.yaml}],
+              analysis: [{script: analysis/e6.py, args: [--tag, cifar]}]}
+
+  E7:
+    title: Cost of secure aggregation (classic SecAgg vs SecAgg+ vs plain sum)
+    variants:
+      default:      # the paper-size model, small groups
+        default: true
+        hardware: cpu
+        steps:
+          - {kind: secagg_bench, args: [--classic, --plus, --plain, --d, "1663370", --drop, "0", "0.1", "0.2", "0.3",
+                                        --reps, "2"], ns: [5, 10, 20, 40]}
+        analysis: [{script: analysis/e7.py}]
+      large:        # scaling sweep to n = 1000 (one SLURM array task per n)
+        hardware: cpu
+        steps:
+          - {kind: secagg_bench, args: [--classic, --plus, --plain, --d, "100000", --drop, "0", "0.1", "0.2",
+                                        --reps, "1"], ns: [10, 20, 50, 100, 200, 500, 1000]}
+        analysis: [{script: analysis/e7.py}]
+
+  E8:
+    title: Which defense survives which attack
+    variants:
+      mnist: {default: true, hardware: cpu, steps: [{kind: grid, grid: experiments/e8/grid.yaml}],
+              analysis: [{script: analysis/e8.py}]}
+      cifar: {hardware: gpu, steps: [{kind: grid, grid: experiments/e8/cifar_grid.yaml}],
+              analysis: [{script: analysis/e8.py, args: [--tag, cifar]}]}
+
+  E9:
+    title: Differential privacy cost, membership inference and gradient inversion
+    variants:
+      mnist:
+        default: true
+        hardware: gpu   # up to 1000 clients per run plus inversion: GPU-bound
+        steps:
+          - {kind: grid, grid: experiments/e9/grid.yaml}
+          - {kind: inversion}
+        analysis: [{script: analysis/e9.py}]
+      cifar: {hardware: gpu, steps: [{kind: grid, grid: experiments/e9/cifar_grid.yaml}],
+              analysis: [{script: analysis/e9.py, args: [--tag, cifar]}]}
+      inversion: {hardware: gpu, steps: [{kind: inversion}], analysis: [{script: analysis/e9.py}]}
+
+  E10:
+    title: Federated LoRA fine-tuning (Qwen2.5 on Dolly-15k)
+    variants:
+      smoke: {hardware: gpu, steps: [{kind: fedlora, config: experiments/e10/smoke.yaml}], analysis: []}
+      sweep_0.5b:
+        default: true
+        hardware: gpu
+        steps: [{kind: fedlora, grid: experiments/e10/sweep_0.5b.yaml}]
+        analysis: [{script: analysis/e10.py, args: [--prefix, e10s]}]
+      headline_1.5b:
+        hardware: gpu
+        steps: [{kind: fedlora, grid: experiments/e10/headline_1.5b.yaml}]
+        analysis: [{script: analysis/e10.py, args: [--prefix, e10h]}]
+
+  E11:
+    title: Asynchronous FedBuff vs synchronous FedAvg under stragglers, dropout and crashes
+    variants:
+      default: {default: true, hardware: cpu, steps: [{kind: grid, grid: experiments/e11/grid.yaml}],
+                analysis: [{script: analysis/e11.py}]}
+
+  E12:
+    title: Exact vs approximate unlearning (rollback, FedEraser, retrain)
+    variants:
+      default: {default: true, hardware: cpu, steps: [{kind: unlearning, grid: experiments/e12/grid.yaml}],
+                analysis: [{script: analysis/e12.py}]}
+
+  E13:
+    title: Gossip learning (D-PSGD), SWIM membership and update compression
+    variants:
+      topo:
+        default: true
+        hardware: gpu
+        steps: [{kind: gossip, grid: experiments/e13/topo.yaml}]
+        analysis: [{script: analysis/e13.py}]
+      churn:
+        hardware: gpu
+        steps:
+          - {kind: gossip, grid: experiments/e13/churn.yaml}
+          - {kind: swim_sim, config: experiments/e13/churn.yaml, workers: 8, hardware: cpu}
+        analysis: [{script: analysis/e13.py}]
+      swim:
+        hardware: cpu
+        steps: [{kind: swim_sim, config: experiments/e13/churn.yaml, workers: 8}]
+        analysis: [{script: analysis/e13.py}]
+      compress:     # FL uplink compression (dfl.grid) and CHOCO-gossip compression
+        hardware: gpu
+        steps:
+          - {kind: grid, grid: experiments/e13/compress.yaml}
+          - {kind: gossip, grid: experiments/e13/compress_gossip.yaml}
+        analysis: [{script: analysis/e13_compress.py}]
+
+  RAFT:
+    title: Raft randomized simulation (safety invariants over many seeds)
+    variants:
+      default:
+        default: true
+        hardware: cpu
+        steps:
+          - {kind: raft_sim, sim_seeds: 10000, nodes: 3, workers: 8}
+          - {kind: raft_sim, sim_seeds: 2000, nodes: 5, workers: 8}
+        analysis: []

@@ -1,0 +1,11 @@
+# E1 (CIFAR-10): centralized baseline with matched compute.
+# One FedAvg round at N=100, cohort 20, E=2 touches 0.2 * 2 = 0.4 epochs of data, so 300 rounds
+# = 120 epochs. Here local_epochs=1 and rounds=120: one logged "round_equiv" is one epoch;
+# analysis/e1.py rescales the x axis to FedAvg rounds (x = epoch * N / cohort / E = epoch * 2.5).
+# Run with: python -m dfl.baselines.centralized --config experiments/e1/cifar_centralized.yaml seed=0
+# (dfl.exp-style runner: the name ends in "centralized"). Seeds 0, 1, 2.
+# Expected runtime: about 8-10 min per seed on one RTX PRO 6000 (120 epochs x 1563 steps); GPU.
+base: ../cifar_base.yaml
+name: cifar_e1_centralized
+rounds: 120
+train: {local_epochs: 1}

@@ -1,0 +1,23 @@
+# E3 (CIFAR-10): how do local epochs trade computation for communication?
+# N = 100, cohort 20, K = 14. Reported: rounds, bytes and local epochs until a target accuracy,
+# for E in {1, 2, 5, 10}; iid and Dirichlet(0.5) label skew; 200 rounds; eval every round.
+# Targets (analysis/e3.py --tag cifar): 50 / 60 / 65 / 70 % and 95% of the centralized accuracy; a
+# target a configuration never reaches is reported as "not reached" (the cifar_gn_cnn plateaus near 70%).
+#   python -m dfl.grid experiments/e3/cifar_grid.yaml ; python analysis/e3.py --tag cifar
+# Expected runtime: 24 runs; per-run cost scales with E (E=1: ~4 min, E=10: ~35 min sequential on one
+# RTX PRO 6000), about 8 h in total; 3-5x less with emulation.batched. Target hardware: GPU cluster.
+base: ../cifar_base.yaml
+name: cifar_e3
+seeds: [0, 1, 2]
+fixed:
+  rounds: 200
+  eval.every: 1
+axes:
+  split:
+    iid: {split.kind: iid}
+    dir0.5: {split.kind: dirichlet, split.alpha: 0.5}
+  epochs:
+    e1: {train.local_epochs: 1}
+    e2: {train.local_epochs: 2}
+    e5: {train.local_epochs: 5}
+    e10: {train.local_epochs: 10}

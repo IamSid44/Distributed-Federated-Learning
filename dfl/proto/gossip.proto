@@ -1,0 +1,87 @@
+// Peer <-> peer: decentralized learning without a coordinator (E13).
+//
+// Membership is SWIM (Das, Gupta and Motivala 2002): periodic Ping, indirect PingReq
+// through k other members when a direct ping times out, suspicion before death, and
+// incarnation numbers so a member can refute a suspicion of itself. Every SWIM message
+// piggybacks a bounded batch of recent membership updates (infection-style dissemination).
+//
+// Model mixing (D-PSGD, Lian et al. 2017) is a bidirectional stream: each side sends its
+// current parameters (or a compressed delta) in chunks and receives the peer's.
+
+syntax = "proto3";
+
+package dfl.gossip;
+
+service Gossip {
+  rpc Ping(PingRequest) returns (PingReply);
+  // Ask the receiver to ping `target` on the sender's behalf and report whether it acked.
+  rpc PingReq(PingReqRequest) returns (PingReply);
+  // Contact any live member to enter the group; the reply carries the full membership.
+  rpc Join(JoinRequest) returns (JoinReply);
+  rpc Exchange(stream ModelChunk) returns (stream ModelChunk);
+}
+
+enum MemberStatus {
+  MEMBER_STATUS_UNSPECIFIED = 0;
+  ALIVE = 1;
+  SUSPECT = 2;
+  DEAD = 3;                    // confirmed failed, or left voluntarily
+}
+
+// One membership fact. A higher incarnation wins; at equal incarnation SUSPECT overrides
+// ALIVE and DEAD overrides both. Only the member itself increments its incarnation.
+message MemberUpdate {
+  string member = 1;           // member id
+  string addr = 2;             // logical host:port of its Gossip service
+  MemberStatus status = 3;
+  uint64 incarnation = 4;
+}
+
+message PingRequest {
+  string from_member = 1;
+  uint64 seq = 2;
+  repeated MemberUpdate updates = 3;
+}
+
+message PingReply {
+  string from_member = 1;      // who answers (the target for Ping, the relay for PingReq)
+  uint64 seq = 2;              // echoes the request's seq
+  bool ack = 3;                // PingReq: true iff the target acked within the timeout
+  repeated MemberUpdate updates = 4;
+}
+
+message PingReqRequest {
+  string from_member = 1;
+  uint64 seq = 2;
+  string target = 3;           // member id to probe
+  string target_addr = 4;
+  uint32 timeout_ms = 5;       // how long the relay waits for the target
+  repeated MemberUpdate updates = 6;
+}
+
+message JoinRequest {
+  string member = 1;
+  string addr = 2;
+  uint64 incarnation = 3;
+}
+
+message JoinReply {
+  bool ok = 1;
+  string detail = 2;
+  repeated MemberUpdate members = 3;   // the receiver's whole membership view, itself included
+}
+
+// Model exchange. The first chunk of a message carries the metadata; the last chunk carries
+// the SHA-256 of the concatenated data. Tensors are serialized as in the blob store.
+message ModelChunk {
+  string from_member = 1;
+  uint64 step = 2;             // sender's local step (sync: the global step; async: its own clock)
+  bytes data = 3;
+  uint64 offset = 4;
+  bool last = 5;
+  string sha256 = 6;           // set on the last chunk
+  double weight = 7;           // mixing weight the sender applies to this pair (Metropolis), or push-sum weight
+  string codec = 8;            // none | topk | randk | qsgd | sign (compressed delta vs. full parameters)
+  uint64 total_size = 9;       // bytes of the whole payload, on the first chunk
+  repeated MemberUpdate updates = 10;  // piggybacked membership, on the first chunk
+}

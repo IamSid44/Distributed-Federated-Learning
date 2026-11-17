@@ -11,6 +11,7 @@ from typing import Any
 import yaml
 
 from dfl.config import config_hash
+from dfl.obs import emit
 
 RUNS_ROOT = Path(__file__).resolve().parents[1] / "runs"
 
@@ -60,6 +61,7 @@ class Run:
         self._rows.append(row)
         self._metrics.write(json.dumps(row) + "\n")
         self._metrics.flush()
+        emit.emit("metrics", **{"run_id": self.run_id, **row})  # live copy; metrics.jsonl stays the truth
 
     def write_json(self, name: str, obj: Any) -> None:
         (self.dir / name).write_text(json.dumps(obj, indent=1))

@@ -1,0 +1,9 @@
+# Live demo, act 3: with the client drop of experiments/demo/secagg.yaml (client 2 dies after sharing
+# keys in round 1), the leader exits right after sending the unmask requests of round 1; the new leader
+# must recover the survivor set from the log and ask again. A second kill hits the key-exchange phase.
+name: demo_secagg_failover
+seed: 31
+failpoints:
+  - {round: 1, point: unmasking}
+  - {round: 3, point: keys}
+timeline: []

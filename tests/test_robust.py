@@ -98,3 +98,48 @@ def test_alie_and_adaptive_use_benign_statistics():
     assert torch.allclose(a.corrupt(torch.zeros(4), None, c), torch.ones(4) - a.z * 0.5)
     out = AdaptiveBackdoor(norm_factor=1.0).corrupt(torch.full((4,), 100.0), None, c)
     assert abs(float(out.norm()) - 3.0) < 1e-5
+
+
+# ---------------------------------------------------------------------- F1: Krum guarantee flag
+def _krum_inputs(m: int, d: int = 8):
+    g = torch.Generator().manual_seed(1)
+    return [WeightedInput(f"c{i:02d}", torch.randn(d, generator=g), 1.0) for i in range(m)]
+
+
+@pytest.mark.parametrize("m, f, holds", [(7, 2, True), (6, 2, False), (5, 1, True), (4, 1, False), (3, 1, False)])
+def test_krum_flags_when_guarantee_fails(m, f, holds):
+    c = ctx()
+    build_aggregator({"aggregator": "krum", "params": {"f": f}}).aggregate(_krum_inputs(m), c)
+    assert c.extra["krum_guarantee"] is holds  # holds iff m > 2f + 2
+    assert c.extra["krum_m"] == m and c.extra["krum_f_requested"] == f
+
+
+def test_krum_warns_once_and_keeps_clamping(caplog):
+    import logging
+
+    from dfl.plugins.aggregators import robust
+
+    robust._warned.clear()
+    with caplog.at_level(logging.WARNING, logger=robust.__name__):
+        for _ in range(3):
+            c = ctx()
+            out = build_aggregator({"aggregator": "krum", "params": {"f": 3}}).aggregate(_krum_inputs(6), c)
+    warnings = [r for r in caplog.records if "does not satisfy" in r.getMessage()]
+    assert len(warnings) == 1  # a repeated (m, f) is reported once
+    assert c.extra["krum_f"] == 3  # clamped to m - 3, behaviour unchanged
+    assert out.shape == (8,)
+
+
+def test_krum_f_frac_flag_uses_the_fraction_of_inputs():
+    for m, frac, holds in [(10, 0.3, True), (8, 0.3, True), (8, 0.4, False)]:
+        c = ctx()
+        build_aggregator({"aggregator": "krum", "params": {"f_frac": frac}}).aggregate(_krum_inputs(m), c)
+        assert c.extra["krum_guarantee"] is holds, (m, frac)
+
+
+# ---------------------------------------------------------------------- F2: individual updates
+@pytest.mark.parametrize("name, needs", [
+    ("fedavg", False), ("fedprox", False), ("median", True), ("trimmed_mean", True), ("krum", True),
+    ("multikrum", True), ("normclip", True), ("fltrust", True)])
+def test_needs_individual_updates_flags(name, needs):
+    assert build_aggregator({"aggregator": name}).needs_individual_updates is needs

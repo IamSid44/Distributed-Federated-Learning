@@ -1,7 +1,8 @@
 """E9: what does privacy cost in accuracy, and what does it buy?
 
-    python analysis/e9.py   ->  figures/e9_accuracy_vs_epsilon.png, figures/e9_summary.csv,
+    python analysis/e9.py [--tag cifar]  ->  figures/e9_accuracy_vs_epsilon.png, figures/e9_summary.csv,
                                 figures/e9_inversion.png, figures/e9_inversion.csv
+(the gradient-inversion figure is only made for the default, MNIST, tag)
 """
 
 from __future__ import annotations
@@ -13,47 +14,43 @@ from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import FIGS, RUNS  # noqa: E402
+from common import FIGS, RUNS, grid_runs, out_name, parse_args, prefix  # noqa: E402
 
-COHORTS = ["c20", "c100", "c500"]
+COHORTS = ["c20", "c100", "c500"]  # plotted in this order when present
 
 
-def grid_runs() -> pd.DataFrame:
-    rows = []
-    for d in RUNS.glob("*_e9_*"):
-        if not (d / "meta.json").exists():
-            continue
-        cfg = yaml.safe_load((d / "config.yaml").read_text())
-        if not cfg["name"].startswith("e9_"):
-            continue
-        _, cohort, mode, sigma = cfg["name"].split("_")
-        meta = json.loads((d / "meta.json").read_text())
-        m = pd.read_json(d / "metrics.jsonl", lines=True)
-        rows.append({"cohort": cohort, "mode": mode, "sigma": float(sigma[1:]), "seed": cfg["seed"],
+def load_runs(pfx: str) -> tuple[pd.DataFrame, dict | None]:
+    rows, cfg0 = [], None
+    for r in grid_runs(pfx):
+        cohort, mode, sigma = r.parts
+        cfg0 = cfg0 or r.cfg
+        meta, m = r.meta, r.metrics()
+        rows.append({"cohort": cohort, "mode": mode, "sigma": float(sigma[1:]), "seed": r.seed,
                      "acc": meta["final_test_acc"], "epsilon": meta.get("epsilon", np.inf),
                      "mia_sample": meta.get("mia_auc_sample"), "mia_client": meta.get("mia_auc_client"),
                      "clipped_frac": m["clipped_frac"].mean() if "clipped_frac" in m else np.nan,
                      "saturated": int(m["saturated"].sum()) if "saturated" in m else 0,
                      "diverged": meta.get("diverged", False), "run_id": meta["run_id"]})
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows), cfg0
 
 
-def accuracy_vs_epsilon(df: pd.DataFrame) -> None:
+def accuracy_vs_epsilon(df: pd.DataFrame, cfg0: dict, tag: str) -> None:
     summary = df.groupby(["cohort", "mode", "sigma"]).agg(
         epsilon=("epsilon", "mean"), acc=("acc", "mean"), acc_std=("acc", "std"), acc_min=("acc", "min"),
         mia_sample=("mia_sample", "mean"), mia_client=("mia_client", "mean"),
         clipped_frac=("clipped_frac", "mean"), saturated=("saturated", "sum"), seeds=("seed", "count")
     ).reset_index()
-    summary["order"] = summary["cohort"].map({c: i for i, c in enumerate(COHORTS)})
+    cohorts = [c for c in COHORTS if c in set(df.cohort)] + sorted(set(df.cohort) - set(COHORTS))
+    summary["order"] = summary["cohort"].map({c: i for i, c in enumerate(cohorts)})
     summary = summary.sort_values(["order", "mode", "sigma"]).drop(columns="order")
-    summary.to_csv(FIGS / "e9_summary.csv", index=False)
+    summary.to_csv(out_name("e9", "summary", tag, "csv"), index=False)
     print(summary.round(4).to_string(index=False))
 
-    fig, axes = plt.subplots(1, len(COHORTS), figsize=(15, 4.2), sharey=True)
-    for ax, cohort in zip(axes, COHORTS, strict=True):
+    fig, axes = plt.subplots(1, len(cohorts), figsize=(5 * len(cohorts), 4.2), sharey=True, squeeze=False)
+    n_total = int(cfg0["clients"]["n"])
+    for ax, cohort in zip(axes[0], cohorts, strict=True):
         sub = summary[summary.cohort == cohort]
         for mode, style in (("central", "o-"), ("distributed", "s--")):
             s = sub[sub["mode"] == mode].sort_values("epsilon")
@@ -67,13 +64,14 @@ def accuracy_vs_epsilon(df: pd.DataFrame) -> None:
                 ax.axhline(float(ref.acc.iloc[0]), color=color, ls=":", lw=1,
                            label="no DP" if mode == "nodp" else "clipping only")
         n = cohort[1:]
-        ax.set(xscale="log", title=f"{n} clients per round (q = {int(n) / 1000:g})", xlabel="ε at δ = 1e-5")
+        ax.set(xscale="log", title=f"{n} clients per round (q = {int(n) / n_total:g})", xlabel="ε at δ = 1e-5")
         ax.grid(alpha=0.3, which="both")
-    axes[0].set_ylabel("final test accuracy (mean ± std, 3 seeds)")
-    axes[0].legend(fontsize=8, loc="lower right")
-    fig.suptitle("E9: accuracy vs privacy, client-level DP-FedAvg on MNIST, N = 1000, 100 rounds")
+    axes[0][0].set_ylabel("final test accuracy (mean ± std, 3 seeds)")
+    axes[0][0].legend(fontsize=8, loc="lower right")
+    fig.suptitle(f"E9: accuracy vs privacy, client-level DP-FedAvg on {cfg0['dataset']['name']}, "
+                 f"N = {n_total}, {cfg0['rounds']} rounds")
     fig.tight_layout()
-    fig.savefig(FIGS / "e9_accuracy_vs_epsilon.png", dpi=150)
+    fig.savefig(out_name("e9", "accuracy_vs_epsilon", tag), dpi=150)
 
 
 def inversion() -> None:
@@ -114,14 +112,16 @@ def inversion() -> None:
     fig.savefig(FIGS / "e9_inversion.png", dpi=150)
 
 
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    tag = parse_args(__doc__, argv).tag
     FIGS.mkdir(exist_ok=True)
-    df = grid_runs()
+    df, cfg0 = load_runs(prefix("e9", tag))
     if len(df):
-        accuracy_vs_epsilon(df)
+        accuracy_vs_epsilon(df, cfg0, tag)
     else:
         print("no finished E9 grid runs")
-    inversion()
+    if not tag:
+        inversion()
 
 
 if __name__ == "__main__":

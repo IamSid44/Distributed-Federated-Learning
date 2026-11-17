@@ -7,15 +7,17 @@
 Every round transition is proposed to the replicated log and acted on only
 after it commits (section 6). Every replica runs this process; only the Raft
 leader drives rounds and serves clients, the others answer NOT_LEADER with a
-hint. A replica that becomes leader resumes from the log: an open round keeps
-collecting until its logged deadline, an AGGREGATED round is recomputed and
-checked against the logged result hash, then committed.
+hint. A replica that becomes leader first waits for its own no-op to commit
+and apply (so it sees everything earlier leaders committed), then resumes from
+the log: an open round keeps collecting until its logged deadline; an AGGREGATED
+round is committed from the logged aggregate blob (a recompute only verifies it).
 
 Failpoints (config `chaos.failpoints`, a list of {round, point}) make the
-leader exit abruptly at an exact point of an exact round, once per run. They
-drive experiment E5. Points, in round order: before_open, after_open, keys
-(SecAgg), collecting, after_deadline, unmasking (SecAgg), after_aggregated,
-after_committed.
+leader exit abruptly at an exact point of an exact round, once per run. Before
+exiting, the leader commits a ChaosMark, so every replica knows it has fired and
+no later leader fires it again. They drive experiment E5. Points, in round
+order: before_open, after_open, keys (SecAgg), collecting, after_deadline,
+unmasking (SecAgg), after_aggregated, after_committed.
 """
 
 from __future__ import annotations
@@ -23,6 +25,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -33,18 +36,20 @@ from pathlib import Path
 
 import grpc
 
-from dfl.blobstore.pool import BlobPool
+from dfl.blobstore.pool import BlobPool, BlobUnavailable
 from dfl.common.hashing import tensor_hash
 from dfl.common.seeds import rng, set_global_determinism
 from dfl.common.serialize import bytes_to_vector, vector_to_bytes
 from dfl.config import config_hash, load_config
-from dfl.coordinator.log import LocalLog, NotLeader, ReplicatedLog
+from dfl.coordinator import secagg_leader
+from dfl.coordinator.log import CommandRejected, LocalLog, NotLeader, ProposeTimeout, ReplicatedLog
 from dfl.coordinator.secagg_leader import SecAggLeaderMixin, secagg_groups_for
-from dfl.coordinator.state import Phase, RoundState
-from dfl.core.round_policy import DeadlinePolicy, cohort_size
+from dfl.coordinator.state import Accepted, Phase, RoundState, accepted_set_hash
+from dfl.core.round_policy import DeadlinePolicy, cohort_size, round_arrivals
 from dfl.data.datasets import load_dataset
 from dfl.data.split import split_for_run
 from dfl.interfaces import ClientInfo, RoundContext, WeightedInput
+from dfl.obs import emit
 from dfl.plugins.aggregators import build_aggregator
 from dfl.plugins.selectors import SELECTORS
 from dfl.plugins.trainers.sgd import SGDTrainer
@@ -78,6 +83,7 @@ class RoundTrack:
     bytes_up: int = 0
     ctrl_bytes: int = 0
     all_in: asyncio.Event = field(default_factory=asyncio.Event)
+    closed: bool = False  # set under submit_lock when collection ends; later submits are LATE (B4)
 
 
 class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
@@ -107,6 +113,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         self.t_start = time.monotonic()
         self.cum_bytes = 0
         self.attempts = 0
+        self.ready_term = -1  # term in which this replica finished wait_ready and drives rounds
 
         set_global_determinism(self.seed)
         self.ds = load_dataset(cfg["dataset"]["name"])
@@ -137,21 +144,36 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
                 if self.track:
                     self.track.ctrl_bytes += size
 
+    @property
+    def serving(self) -> bool:
+        """Leader that has caught up with the log in its current term (B3)."""
+        return self.rlog.is_leader and self.ready_term == self.rlog.term
+
     def _event(self, event: str, **kw) -> None:
         """Leadership and failpoint events; E5 reads failover timing from these."""
-        self.events.write(json.dumps({"t": time.time(), "node": self.node_id, "term": self.rlog.term,
-                                      "event": event, **kw}) + "\n")
+        rec = {"t": time.time(), "node": self.node_id, "term": self.rlog.term, "event": event, **kw}
+        self.events.write(json.dumps(rec) + "\n")
         self.events.flush()
+        emit.emit("coord", **rec)
 
-    def _failpoint(self, point: str, round_id: int) -> None:
-        if (round_id, point) not in self.failpoints:
+    async def _failpoint(self, round_id: int, point: str) -> None:
+        """Exit abruptly at (round, point) if armed, once per run across all replicas: the
+        ChaosMark commits first, so a restarted or new leader sees it has fired. A replica
+        that cannot commit it (no longer leader) does not fire."""
+        if isinstance(round_id, str):  # tolerate the old (point, round_id) argument order
+            round_id, point = point, round_id
+        key = (int(round_id), point)
+        if key not in self.failpoints or key in self.sm.fired:
             return
-        marker = self.run.dir / f"failpoint_{round_id}_{point}.fired"
-        if marker.exists():  # once per run, whichever replica gets there
+        try:
+            await self._propose(chaos=pb.ChaosMark(round_id=key[0], point=point, node=self.node_id))
+        except (NotLeader, ProposeTimeout, CommandRejected) as e:
+            self._event("failpoint_skipped", round_id=key[0], point=point, error=type(e).__name__)
             return
-        marker.write_text(self.node_id)
-        self._event("failpoint", round_id=round_id, point=point)
-        log.warning("failpoint %s at round %d: exiting", point, round_id)
+        self._event("failpoint", round_id=key[0], point=point)
+        log.warning("failpoint %s at round %d: exiting", point, key[0])
+        emit.emit("obs", **emit.stats())
+        emit.flush(0.5)
         os._exit(137)
 
     def _drop_clients(self) -> None:
@@ -211,13 +233,15 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         status = pb.Status.Name(reply.ack.status)
         self.submit_counts[status] = self.submit_counts.get(status, 0) + 1
         open_r = self.sm.open_round()
-        self.audit.write(json.dumps({  # every submission and its outcome; read by checkers C2, C5
+        rec = {  # every submission and its outcome; read by checkers C2, C5
             "t": time.time(), "node": self.node_id, "term": self.rlog.term, "fence_term": request.fence.term,
             "round_id": request.fence.round_id, "open_round": open_r.round_id if open_r else None,
             "client_id": request.client_id, "update_hash": request.update_hash,
             "n_samples": request.n_samples, "weight": request.weight, "status": status,
-            "detail": reply.ack.detail}) + "\n")
+            "detail": reply.ack.detail}
+        self.audit.write(json.dumps(rec) + "\n")
         self.audit.flush()
+        emit.emit("audit", **rec)
         return reply
 
     async def _submit(self, req: pb.SubmitUpdateRequest) -> pb.SubmitAck:
@@ -225,7 +249,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             return pb.SubmitAck(ack=pb.Ack(status=status, detail=detail),
                                 fence=self._fence(req.fence.round_id))
 
-        if not self.rlog.is_leader:
+        if not self.serving:  # a new leader answers only once it has caught up with the log (B3)
             return pb.SubmitAck(ack=self._not_leader())
         if req.fence.term < self.rlog.term:
             # A client fenced by an older leader's term. If the round is still open it may
@@ -242,8 +266,9 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             if track:
                 track.bytes_down += req.bytes_down
                 track.bytes_up += req.bytes_up
+            closed = track is not None and track.round_id == req.fence.round_id and track.closed
             if r is None or r.round_id != req.fence.round_id or r.phase != Phase.COLLECTING \
-                    or time.time() * 1000 > r.deadline_unix_ms:
+                    or closed or time.time() * 1000 > r.deadline_unix_ms:
                 if track:
                     track.late.add(f"{req.client_id}@{req.fence.round_id}")
                 return ack(pb.REJECTED_LATE, "round closed or deadline passed")
@@ -264,15 +289,37 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             try:
                 await self._propose(accept=pb.UpdateAccepted(
                     round_id=r.round_id, client_id=req.client_id, update_hash=req.update_hash,
-                    n_samples=req.n_samples, weight=req.weight))
+                    n_samples=req.n_samples, weight=req.weight, arrival_ms=int(time.time() * 1000)))
             except NotLeader:
                 return pb.SubmitAck(ack=self._not_leader())
-            self._failpoint("collecting", r.round_id)
+            except ProposeTimeout:  # outcome unknown: the client keeps it and resubmits (DUPLICATE if it landed)
+                return pb.SubmitAck(ack=pb.Ack(status=pb.NOT_LEADER, leader_hint=self.rlog.leader_hint,
+                                               detail="proposal timed out; resubmit"))
+            except CommandRejected as e:  # in the log as a no-op: a definite rejection (B1)
+                return ack(self._rejection_status(e.reason), e.reason)
+            await self._failpoint(r.round_id, "collecting")
             if track:
                 track.arrivals[req.client_id] = time.monotonic() - track.opened_at
                 if self.dcfg["early_close"] and len(r.accepted) == len(self._expected_inputs(r)):
                     track.all_in.set()
             return ack(pb.ACCEPTED)
+
+    @staticmethod
+    def _rejection_status(reason: str) -> int:
+        """Map a state-machine rejection of an accept to the status the client acts on."""
+        if "already accepted" in reason:
+            return pb.REJECTED_CONFLICT
+        if "not in cohort" in reason or "key holder" in reason:
+            return pb.REJECTED_NOT_IN_COHORT
+        return pb.REJECTED_LATE
+
+    async def Unmask(self, request, context):  # noqa: N802
+        """B7: an unmask response fenced by an older term is refused before it reaches SecAgg."""
+        if not self.serving:  # as the mixin answers a non-leader; a new leader re-sends its requests
+            return pb.Ack(status=pb.REJECTED_LATE, leader_hint=self.rlog.leader_hint)
+        if request.fence.term < self.rlog.term:
+            return pb.Ack(status=pb.REJECTED_STALE_TERM, detail=f"term {request.fence.term} < {self.rlog.term}")
+        return await super().Unmask(request, context)
 
     def _expected_weight(self, n_samples: int, secagg: bool) -> float:
         """The aggregation weight a client must report. Under SecAgg it is scaled to <= 1 so
@@ -299,19 +346,46 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
     async def lead(self) -> None:
         """Runs on every replica: drive rounds while leader, stand by otherwise, stop when the
         log says training is complete."""
+        rejections = 0
         while self.sm.committed_rounds < self.target:
             if not self.rlog.is_leader:
+                self.ready_term = -1
                 await asyncio.sleep(0.05)
                 continue
-            self._event("became_leader", committed=self.sm.committed_rounds)
-            log.info("%s is leader (term %d), committed %d", self.node_id, self.rlog.term,
-                     self.sm.committed_rounds)
             try:
+                await self.rlog.wait_ready()  # B3: see every entry earlier leaders committed
+                self.ready_term = self.rlog.term
+                self._event("became_leader", committed=self.sm.committed_rounds)
+                log.info("%s is leader (term %d), committed %d", self.node_id, self.rlog.term,
+                         self.sm.committed_rounds)
                 await self._drive()
             except NotLeader:
                 self._event("lost_leadership")
                 log.warning("%s lost leadership", self.node_id)
+                self.ready_term = -1
                 self._drop_clients()
+            except ProposeTimeout as e:
+                # The entry may still commit: start over from whatever the log says.
+                self._event("propose_timeout", index=e.index)
+                log.warning("%s: proposal %d timed out; re-reading the log", self.node_id, e.index)
+                self.ready_term = -1
+                self._drop_clients()
+            except CommandRejected as e:
+                # B1: a transition the state machine refused changed nothing. Never act on it:
+                # abort the open round (if any) and drive again from the log.
+                rejections += 1
+                self._event("command_rejected", index=e.index, reason=e.reason)
+                log.error("%s: entry %d rejected: %s", self.node_id, e.index, e.reason)
+                if rejections > 10:
+                    raise RuntimeError(f"too many rejected proposals; last: {e.reason}") from e
+                open_r = self.sm.open_round()
+                if open_r is not None:
+                    with contextlib.suppress(NotLeader, ProposeTimeout, CommandRejected):
+                        await self._propose(aborted=pb.Aborted(round_id=open_r.round_id,
+                                                               reason=f"rejected entry: {e.reason}"))
+                        self._send(open_r.cohort, pb.CoordinatorEvent(round_aborted=pb.RoundAborted(
+                            fence=self._fence(open_r.round_id), reason="rejected entry")))
+                self.track = None
         # Training is complete in the log. Exactly one replica writes the final report: the
         # leader. If the last leader died right after the final commit, wait for the election.
         for _ in range(100):
@@ -324,7 +398,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             await asyncio.sleep(0.05)
 
     async def _await_clients(self) -> None:
-        fresh = self.sm.applied_index <= 1  # nothing but a no-op: the run is just starting
+        fresh = not self.sm.rounds  # no round opened yet: the run is just starting
         wait = float(self.dcfg["start_timeout_s"]) if fresh else 2 * float(self.dcfg["dead_after_s"])
         with contextlib.suppress(asyncio.TimeoutError):
             await asyncio.wait_for(self.joined.wait(), wait)
@@ -350,6 +424,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             self._event("backfilled_row", round_id=rid)
 
     async def _drive(self) -> None:
+        self.policy.rebuild(self.sm)  # B6: the deadline history of every round closed so far
         self._backfill_rows()
         await self._await_clients()
         model, base_hash = await self._current_model()
@@ -385,9 +460,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         if r.phase == Phase.SURVIVORS:  # S and D are fixed: unmask exactly those sets
             return await self._finish_secagg(r, model, base_hash, row)
         if r.phase == Phase.AGGREGATED:
-            inputs = await self._secagg_unmask(r) if r.secagg else await self._plain_inputs(r.accepted)
-            return await self._aggregate_and_commit(r, inputs, model, base_hash, row,
-                                                    expect_result=r.result_hash)
+            return await self._resume_aggregated(r, model, base_hash, row)
         # KEYS: the shares the old leader relayed are gone with it. Nothing has been unmasked,
         # so aborting is safe; the round reopens under a new id.
         return await self._abort_round(r, f"takeover in {r.phase}", row, model, base_hash)
@@ -399,7 +472,12 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         if r.secagg:
             gid = r.group_of(cid)
             if gid is not None:
-                rs.secagg_params.CopyFrom(self._sa_params(r, gid))
+                params = self._sa_params(r, gid)
+                neighbours_for = getattr(secagg_leader, "neighbours_for", None)  # SecAgg+ (WP5)
+                if neighbours_for is not None:
+                    del params.neighbours[:]
+                    params.neighbours.extend(neighbours_for(self, r, gid, cid) or [])
+                rs.secagg_params.CopyFrom(params)
         return pb.CoordinatorEvent(round_start=rs)
 
     def _send_round_start(self, r: RoundState) -> None:
@@ -424,14 +502,15 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         T = self.policy.deadline()
         secagg = bool(cfg["secagg"]["enabled"])
         groups = secagg_groups_for(cfg, cohort, self.seed, r_id) if secagg else []
-        self._failpoint("before_open", r_id)
+        await self._failpoint(r_id, "before_open")
         self.track = RoundTrack(r_id, time.monotonic())
+        opened_ms = int(time.time() * 1000)
         await self._propose(open=pb.OpenRound(
             round_id=r_id, base_model_hash=base_hash, cohort=cohort,
-            deadline_unix_ms=int((time.time() + T) * 1000), config_hash=self.cfg_hash, secagg=secagg,
-            groups=groups))
+            deadline_unix_ms=opened_ms + int(T * 1000), config_hash=self.cfg_hash, secagg=secagg,
+            groups=groups, opened_unix_ms=opened_ms))
         r = self.sm.rounds[r_id]
-        self._failpoint("after_open", r_id)
+        await self._failpoint(r_id, "after_open")
         if secagg:
             self._sa_reset(r_id)
         self._send_round_start(r)
@@ -456,7 +535,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             inputs.append(WeightedInput(cid, vec, a.weight))
         return inputs
 
-    async def _finish_secagg(self, r: RoundState, model, base_hash, row):
+    async def _finish_secagg(self, r: RoundState, model, base_hash, row, accepted: dict | None = None):
         """Survivor sets are committed (or get committed now); unmask and aggregate."""
         if r.phase == Phase.COLLECTING:
             await self._secagg_survivors(r)
@@ -474,7 +553,8 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             return await self._abort_round(r, f"only {unmasked} inputs unmasked < K={self.k}",
                                            row, model, base_hash)
         row["contributing"] = unmasked
-        return await self._aggregate_and_commit(r, inputs, model, base_hash, row)
+        snapshot = dict(r.accepted) if accepted is None else accepted  # survivors fixed: no more accepts
+        return await self._aggregate_and_commit(r, inputs, snapshot, model, base_hash, row)
 
     async def _close_round(self, r: RoundState, model, base_hash, T: float, allow_extension: bool):
         track = self.track
@@ -487,11 +567,12 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
                 round_id=r.round_id, deadline_unix_ms=r.deadline_unix_ms + int(T * ext * 1000)))
             await self._wait_until(r.deadline_unix_ms, track.all_in)
 
-        async with self.submit_lock:  # nothing is accepted after this point
+        async with self.submit_lock:  # nothing is accepted after this point (B4)
+            track.closed = True
             accepted = dict(r.accepted)
             phase_ok = r.phase == Phase.COLLECTING
-        self._failpoint("after_deadline", r.round_id)
-        self.policy.observe(list(track.arrivals.values()))
+        await self._failpoint(r.round_id, "after_deadline")
+        self.policy.observe(round_arrivals(r))  # from the log, exactly as rebuild() replays it (B6)
         row = {"round_id": r.round_id, "cohort": len(r.cohort), "accepted": len(accepted),
                "late": len(track.late),  # REJECTED_LATE received during this round's window
                "missing": len(r.cohort) - len(accepted),
@@ -501,35 +582,74 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         if not phase_ok:
             return await self._abort_round(r, f"collection ended in phase {r.phase}", row, model, base_hash)
         if r.secagg:
-            return await self._finish_secagg(r, model, base_hash, row)
+            return await self._finish_secagg(r, model, base_hash, row, accepted)
         if len(accepted) < self.k:
             return await self._abort_round(r, f"{len(accepted)} < K={self.k}", row, model, base_hash)
         row["contributing"] = len(accepted)
-        return await self._aggregate_and_commit(r, await self._plain_inputs(accepted), model, base_hash, row)
+        return await self._aggregate_and_commit(r, await self._plain_inputs(accepted), accepted, model,
+                                                base_hash, row)
 
-    async def _aggregate_and_commit(self, r: RoundState, inputs: list[WeightedInput], model, base_hash, row,
-                                    expect_result: str | None = None):
-        """Deterministic: inputs in sorted order, fixed-point sum. A leader that takes over an
-        AGGREGATED round recomputes and must reproduce the logged result hash exactly."""
-        accepted = r.accepted
+    def _aggregate(self, r: RoundState, inputs: list[WeightedInput], model):
+        """Deterministic: inputs in sorted order, fixed-point sum."""
         ctx = RoundContext(r.round_id, self.seed, model, self.cfg, min_participants=self.k)
-        agg = self.aggregator.aggregate(inputs, ctx)
-        new_model = model + float(self.cfg["aggregation"]["server_lr"]) * agg
+        return self.aggregator.aggregate(inputs, ctx)
+
+    async def _aggregate_and_commit(self, r: RoundState, inputs: list[WeightedInput],
+                                    accepted: dict[str, Accepted], model, base_hash, row):
+        """Aggregate the snapshot taken when collection closed, log it, commit (B4)."""
+        if accepted != r.accepted:  # cannot happen while track.closed holds; never aggregate a moving set
+            return await self._abort_round(r, "accepted set changed after collection closed", row,
+                                           model, base_hash)
+        try:
+            agg = self._aggregate(r, inputs, model)
+        except (OverflowError, ValueError) as e:  # e.g. a NaN/inf or oversized update: abort, don't crash-loop
+            self._event("aggregate_failed", round_id=r.round_id, error=str(e))
+            return await self._abort_round(r, f"aggregation failed: {e}", row, model, base_hash)
         result_hash, _ = await asyncio.to_thread(self.blobs.put, vector_to_bytes(agg), "aggregate")
+        await self._propose(aggregated=pb.Aggregated(round_id=r.round_id, result_hash=result_hash,
+                                                     accepted_set_hash=accepted_set_hash(r.round_id, accepted)))
+        await self._failpoint(r.round_id, "after_aggregated")
+        return await self._commit_aggregate(r, agg, result_hash, accepted, model, row)
+
+    async def _resume_aggregated(self, r: RoundState, model, base_hash, row):
+        """B5: the aggregate blob named in the log is authoritative: new = base + lr * logged.
+        A recompute only verifies it (plain) and a mismatch is reported, not fatal; SecAgg
+        does not unmask again. Only if the blob is gone is the round rebuilt from its inputs,
+        and if that does not reproduce the logged hash the round aborts."""
+        accepted = dict(r.accepted)
+        logged = None
+        with contextlib.suppress(BlobUnavailable):
+            logged = bytes_to_vector(await asyncio.to_thread(self.blobs.get, r.result_hash))
+        if logged is not None and r.secagg:
+            return await self._commit_aggregate(r, logged, r.result_hash, accepted, model, row)
+        again = again_hash = None
+        try:
+            inputs = await self._secagg_unmask(r) if r.secagg else await self._plain_inputs(accepted)
+            again = self._aggregate(r, inputs, model)
+            again_hash = hashlib.sha256(vector_to_bytes(again)).hexdigest()
+        except BlobUnavailable as e:
+            self._event("recompute_skipped", round_id=r.round_id, error=str(e))
+        same = again_hash == r.result_hash
+        self._event("recomputed_aggregate", round_id=r.round_id, matches_logged=same)
+        if not same:
+            self._event("recompute_mismatch", round_id=r.round_id, logged=r.result_hash,
+                        recomputed=again_hash, logged_blob=logged is not None)
+        if logged is not None:
+            return await self._commit_aggregate(r, logged, r.result_hash, accepted, model, row)
+        if same:
+            await asyncio.to_thread(self.blobs.put, vector_to_bytes(again), "aggregate")  # restore the blob
+            return await self._commit_aggregate(r, again, r.result_hash, accepted, model, row)
+        return await self._abort_round(r, "logged aggregate blob missing and recompute differs", row,
+                                       model, base_hash)
+
+    async def _commit_aggregate(self, r: RoundState, agg, result_hash: str, accepted: dict[str, Accepted],
+                                model, row):
+        new_model = model + float(self.cfg["aggregation"]["server_lr"]) * agg
         model_hash, _ = await asyncio.to_thread(self.blobs.put, vector_to_bytes(new_model), "model")
-        if expect_result is not None:
-            same = result_hash == expect_result
-            self._event("recomputed_aggregate", round_id=r.round_id, matches_logged=same)
-            if not same:
-                raise RuntimeError(f"round {r.round_id}: recomputed aggregate differs from the logged one")
-        else:
-            await self._propose(aggregated=pb.Aggregated(round_id=r.round_id, result_hash=result_hash,
-                                                         accepted_set_hash=r.accepted_set_digest()))
-            self._failpoint("after_aggregated", r.round_id)
         await self._propose(committed=pb.Committed(round_id=r.round_id, model_hash=model_hash,
                                                    accepted_count=len(accepted)))
         self._event("round_committed", round_id=r.round_id)  # E5 recovery time is measured to this
-        self._failpoint("after_committed", r.round_id)
+        await self._failpoint(r.round_id, "after_committed")
         track = self.track
         self._send(r.cohort, pb.CoordinatorEvent(round_committed=pb.RoundCommitted(
             fence=self._fence(r.round_id), model_hash=model_hash, accepted_count=len(accepted),
@@ -575,6 +695,7 @@ async def serve(cfg: dict, node_id: str | None, run_dir: Path | None) -> None:
     replicas = dc.get("replicas") or []
     state_root = Path(dc["state_dir"])
     run = Run(cfg, run_dir=run_dir)
+    emit.configure(run.dir / "obs", node=node_id or "coord-1", push=(cfg.get("obs") or {}).get("push"))
     if replicas:
         from dfl.raft.core import RaftConfig
         from dfl.raft.node import RaftLog
@@ -591,7 +712,7 @@ async def serve(cfg: dict, node_id: str | None, run_dir: Path | None) -> None:
         port = int(me["client"].rsplit(":", 1)[1])
     else:
         node_id = node_id or "coord-1"
-        rlog = LocalLog(state_root / "coordinator")
+        rlog = LocalLog(state_root / "coordinator", node_id)
         port = int(dc["coordinator"].rsplit(":", 1)[1])
 
     coord = Coordinator(cfg, rlog, run, node_id)
@@ -600,16 +721,25 @@ async def serve(cfg: dict, node_id: str | None, run_dir: Path | None) -> None:
     server.add_insecure_port(f"0.0.0.0:{port}")
     await server.start()
     log.info("coordinator %s on :%d term=%d run=%s", node_id, port, rlog.term, run.run_id)
+    stats = asyncio.create_task(_obs_stats_loop())
     try:
         await coord.lead()
         await asyncio.sleep(1.5)  # let Finished events drain and followers catch up
     finally:
+        stats.cancel()
+        emit.emit("obs", **emit.stats())  # final {sent, dropped}, so the collector can detect drops
         await server.stop(grace=1.0)
         if hasattr(rlog, "stop"):
             await rlog.stop()
     if coord.rlog.is_leader or not replicas:
         print(f"run {run.run_id}: final acc {run.meta.get('final_test_acc', float('nan')):.4f}  -> {run.dir}",
               flush=True)
+
+
+async def _obs_stats_loop(every_s: float = 5.0) -> None:
+    while True:
+        await asyncio.sleep(every_s)
+        emit.emit("obs", **emit.stats())
 
 
 def main(argv: list[str] | None = None) -> None:

@@ -9,6 +9,9 @@ Commands that are invalid in the current state (a second accept for the same
 client, an accept for a closed round, ...) are recorded as rejected no-ops
 rather than raising, so a bad proposal can never wedge the log. The leader
 validates before proposing; `apply` re-validates so safety does not depend on it.
+
+ChaosMark entries record that a failpoint fired (once per run, whichever replica gets
+there); they never touch round state.
 """
 
 from __future__ import annotations
@@ -35,6 +38,7 @@ class Accepted:
     update_hash: str
     n_samples: int
     weight: float
+    arrival_ms: int = 0  # leader wall clock at acceptance (timing only; not in accepted_set_hash)
 
 
 @dataclass
@@ -54,6 +58,7 @@ class RoundState:
     accepted_set_hash: str = ""
     model_hash: str = ""
     abort_reason: str = ""
+    opened_unix_ms: int = 0  # leader wall clock at open (timing only)
 
     @property
     def closed(self) -> bool:
@@ -84,6 +89,7 @@ class RoundStateMachine:
         self.next_round_id: int = 0
         self.applied_index: int = 0
         self.rejected: list[tuple[int, str]] = []  # (log index, reason), for checkers
+        self.fired: set[tuple[int, str]] = set()   # (round_id, failpoint) already fired
 
     # ------------------------------------------------------------------ queries
     def open_round(self) -> RoundState | None:
@@ -131,6 +137,7 @@ class RoundStateMachine:
             config_hash=c.config_hash,
             secagg=c.secagg,
             phase=Phase.KEYS if c.secagg else Phase.COLLECTING,
+            opened_unix_ms=int(c.opened_unix_ms),
         )
         if c.secagg:
             seen: set[str] = set()
@@ -195,7 +202,8 @@ class RoundStateMachine:
                 return f"{c.client_id} is not a key holder of its group"
             if g["survivors"] is not None:
                 return f"{c.client_id}: its group's survivor set is already committed"
-        r.accepted[c.client_id] = Accepted(c.update_hash, int(c.n_samples), float(c.weight))
+        r.accepted[c.client_id] = Accepted(c.update_hash, int(c.n_samples), float(c.weight),
+                                           int(c.arrival_ms))
         return None
 
     def _apply_survivors(self, c: pb.SurvivorsCommitted) -> str | None:
@@ -222,7 +230,10 @@ class RoundStateMachine:
         r = self._round(c.round_id)
         if isinstance(r, str):
             return r
-        if r.phase not in (Phase.COLLECTING, Phase.SURVIVORS):
+        # Plain rounds aggregate straight from COLLECTING. A SecAgg round must first have every
+        # group's survivor set in the log, so a faulty leader cannot close a masked round unmasked.
+        expected = Phase.SURVIVORS if r.secagg else Phase.COLLECTING
+        if r.phase != expected:
             return f"aggregated in phase {r.phase}"
         if c.accepted_set_hash != r.accepted_set_digest():
             return "accepted set hash does not match the log"
@@ -254,6 +265,13 @@ class RoundStateMachine:
         self.current = None
         return None
 
+    def _apply_chaos(self, c: pb.ChaosMark) -> str | None:
+        key = (int(c.round_id), c.point)
+        if key in self.fired:
+            return f"failpoint {c.point}@{c.round_id} already fired"
+        self.fired.add(key)
+        return None
+
     # ------------------------------------------------------------------ snapshots
     def snapshot(self) -> bytes:
         state = {
@@ -264,6 +282,7 @@ class RoundStateMachine:
             "next_round_id": self.next_round_id,
             "applied_index": self.applied_index,
             "rejected": self.rejected,
+            "fired": sorted([r, p] for r, p in self.fired),
         }
         return json.dumps(state, sort_keys=True).encode()
 
@@ -282,4 +301,5 @@ class RoundStateMachine:
         sm.next_round_id = s["next_round_id"]
         sm.applied_index = s["applied_index"]
         sm.rejected = [tuple(x) for x in s["rejected"]]
+        sm.fired = {(int(r), p) for r, p in s.get("fired", [])}
         return sm

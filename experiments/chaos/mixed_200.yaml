@@ -1,0 +1,46 @@
+# The 200-round integration scenario (CPU cluster, scripts/slurm/deploy.sbatch):
+#   link delays everywhere, a periodic bandwidth squeeze, leader partitions, leader kills,
+#   follower pauses and random client kills. Round-based triggers keep it meaningful whatever
+#   the round duration is; everything heals at round 195 so the run ends clean.
+name: mixed_200
+seed: 200
+baseline: {delay_ms: 2, jitter_ms: 1}
+timeline:
+  - every_rounds: 50              # bandwidth squeeze on every client uplink for 2 minutes
+    start_round: 15
+    action: netem
+    src: clients
+    params: {delay_ms: 40, jitter_ms: 15, rate_kbit: 100000, loss: 0.002}
+    for: 120
+  - every_rounds: 40              # leader isolated: election, takeover of the open round
+    start_round: 20
+    count: 4
+    action: partition
+    target: leader
+    mode: blackhole
+    for: 12
+  - every_rounds: 30              # leader crash, restarted from disk
+    start_round: 10
+    count: 6
+    action: kill
+    target: leader
+    restart_after: 5
+  - every: 120                    # a follower freezes (no votes, no acks) for a few seconds
+    start: 60
+    jitter: 20
+    action: pause
+    target: follower
+    for: 6
+  - every: 45                     # client churn
+    start: 30
+    jitter: 15
+    action: kill
+    target: random_client
+    restart_after: 10
+  - at_round: 120                 # one partition with RST instead of silence
+    action: partition
+    target: leader
+    mode: reject
+    for: 6
+  - at_round: 195
+    action: heal

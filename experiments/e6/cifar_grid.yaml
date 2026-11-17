@@ -1,0 +1,41 @@
+# E6 (CIFAR-10): privacy vs robustness. Inputs are first reduced to random group sums of size g,
+# exactly what grouped SecAgg hands the server; robust aggregation then runs across group sums.
+# N = 100, cohort 50 (so ~35-50 accepted, K = 35), E = 1, 100 rounds, backdoor attack (boost 3).
+#
+# Why it degrades (analysis/e6.py checks this): a group of g clients is poisoned if it holds at least one
+# attacker, so a fraction 1-(1-f)^g of the groups is poisoned (f = .2, g = 5: 67%; g = 10: 89%).
+# Median / trimmed mean need < 50% poisoned inputs, and Krum needs n_groups > 2f' + 2 with f' the
+# number of poisoned groups; with n_groups = cohort / g both fail once g is large. Larger g is more
+# private (each revealed sum hides g clients) but less robust. g = 1 means no grouping.
+# Defense parameters follow the attack fraction f: trimmed beta = f + 0.05, krum f_frac = f.
+#   python -m dfl.grid experiments/e6/cifar_grid.yaml ; python analysis/e6.py --tag cifar
+# Expected runtime: 120 runs x about 4 min sequential (50 clients x 16 steps x 100 rounds) on one RTX PRO
+# 6000, about 8 h; roughly 2-3 h with emulation.batched. Target hardware: GPU cluster.
+base: ../cifar_base.yaml
+name: cifar_e6
+seeds: [0, 1, 2]
+fixed:
+  rounds: 100
+  eval.every: 5
+  round.cohort_size: 50
+  round.min_participants: 35
+  train.local_epochs: 1
+  split.kind: dirichlet
+  split.alpha: 0.5
+  attack.name: backdoor
+  attack.params: {boost: 3.0}
+axes:
+  defense:
+    fedavg: {aggregation.aggregator: fedavg}
+    median: {aggregation.aggregator: median}
+    trimmed: {aggregation.aggregator: trimmed_mean}
+    krum: {aggregation.aggregator: krum}
+  g:
+    g1: {aggregation.group_size: 0}
+    g2: {aggregation.group_size: 2}
+    g5: {aggregation.group_size: 5}
+    g10: {aggregation.group_size: 10}
+    g25: {aggregation.group_size: 25}
+  f:
+    f0.1: {attack.fraction: 0.1, aggregation.params: {beta: 0.15, f_frac: 0.1}}
+    f0.2: {attack.fraction: 0.2, aggregation.params: {beta: 0.25, f_frac: 0.2}}

@@ -1,0 +1,36 @@
+# E13 part 2: update compression in federated averaging. How much uplink traffic can top-k, rand-k,
+# QSGD and sign compression save, and what does error feedback (EF) buy back?
+# CIFAR-10, Dirichlet(0.5) label skew, N = 100 clients, cohort 20, 300 rounds, 3 seeds. Only the uplink
+# (client -> server delta, after clip/noise, before aggregation) is compressed; the downlink model is
+# dense. Compression is incompatible with SecAgg (validate() forbids it). Per-client EF residuals
+# persist across rounds (a client that sits out a round keeps its residual and sends it later).
+# Hardware: GPU cluster (2x RTX PRO 6000); 16 compressors x 3 seeds = 48 runs of the cifar_base.yaml
+# workload (a few minutes each with emulation.batched), roughly 3-5 h on one GPU in total.
+#   python -m dfl.grid experiments/e13/compress.yaml [--dry-run]
+#   python analysis/e13_compress.py
+# Names: e13_compress_<kind><param>[-ef|-noef]; topkN: k = N% of the coordinates (10, 1, 01 = 0.1%),
+# randk unbiased (d/k scaled) without EF and unscaled with EF, qsgdB: B bits per level (+ sign bit).
+base: ../cifar_base.yaml
+name: e13_compress
+seeds: [0, 1, 2]
+fixed:
+  split.kind: dirichlet
+  split.alpha: 0.5
+axes:
+  comp:
+    none: {compress.kind: none}
+    topk10-ef: {compress.kind: topk, compress.k_frac: 0.1, compress.error_feedback: true}
+    topk10-noef: {compress.kind: topk, compress.k_frac: 0.1, compress.error_feedback: false}
+    topk1-ef: {compress.kind: topk, compress.k_frac: 0.01, compress.error_feedback: true}
+    topk1-noef: {compress.kind: topk, compress.k_frac: 0.01, compress.error_feedback: false}
+    topk01-ef: {compress.kind: topk, compress.k_frac: 0.001, compress.error_feedback: true}
+    topk01-noef: {compress.kind: topk, compress.k_frac: 0.001, compress.error_feedback: false}
+    randk1-ef: {compress.kind: randk, compress.k_frac: 0.01, compress.error_feedback: true}
+    randk1-noef: {compress.kind: randk, compress.k_frac: 0.01, compress.error_feedback: false}
+    qsgd2-ef: {compress.kind: qsgd, compress.bits: 2, compress.error_feedback: true}
+    qsgd2-noef: {compress.kind: qsgd, compress.bits: 2, compress.error_feedback: false}
+    qsgd4-ef: {compress.kind: qsgd, compress.bits: 4, compress.error_feedback: true}
+    qsgd4-noef: {compress.kind: qsgd, compress.bits: 4, compress.error_feedback: false}
+    qsgd8-noef: {compress.kind: qsgd, compress.bits: 8, compress.error_feedback: false}
+    sign-ef: {compress.kind: sign, compress.error_feedback: true}
+    sign-noef: {compress.kind: sign, compress.error_feedback: false}

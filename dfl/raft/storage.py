@@ -18,6 +18,17 @@ from dfl.raft.core import Entry, Storage
 _REC = struct.Struct("<QI")  # term, command length
 
 
+def fsync_dir(path: Path) -> None:
+    """Make a rename durable. POSIX only: Windows cannot open a directory for fsync."""
+    if os.name == "nt":
+        return
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _fsync_write(path: Path, data: bytes) -> None:
     tmp = path.with_suffix(path.suffix + ".tmp")
     with tmp.open("wb") as f:
@@ -25,6 +36,7 @@ def _fsync_write(path: Path, data: bytes) -> None:
         f.flush()
         os.fsync(f.fileno())
     os.replace(tmp, path)
+    fsync_dir(path.parent)  # the rename itself must survive a crash
 
 
 class FileStorage(Storage):
@@ -32,6 +44,7 @@ class FileStorage(Storage):
         super().__init__()
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
+        fsync_dir(self.root.parent)
         self._meta = self.root / "raft_meta.json"
         self._logf = self.root / "raft_log.bin"
         if self._meta.exists():
@@ -39,7 +52,10 @@ class FileStorage(Storage):
             self.term, self.voted_for = int(m["term"]), m["voted_for"]
         if self._logf.exists():
             self.log = self._read_log()
+        new_log = not self._logf.exists()
         self._fh = self._logf.open("ab")
+        if new_log:
+            fsync_dir(self.root)  # a freshly created log file's directory entry
 
     def _read_log(self) -> list[Entry]:
         data = self._logf.read_bytes()

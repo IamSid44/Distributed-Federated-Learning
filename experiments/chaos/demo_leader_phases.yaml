@@ -1,0 +1,15 @@
+# Live demo, act 2: the leader dies in different phases of different rounds. Two exact-phase
+# failpoints (the leader exits itself at that point), one external SIGKILL when a round opens, and
+# one more failpoint after the commit. Each dead replica is restarted from disk by its agent.
+# Rounds that never happen (a short laptop run) simply do not fire.
+name: demo_leader_phases
+seed: 21
+failpoints:
+  - {round: 1, point: after_open}       # round opened, nobody has uploaded yet
+  - {round: 3, point: collecting}       # some updates in, deadline not reached
+  - {round: 5, point: after_committed}  # committed, before the next round opens
+timeline:
+  - at_round: 2
+    action: kill                         # SIGKILL / TerminateProcess, no cleanup at all
+    target: leader
+    restart_after: 3

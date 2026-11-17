@@ -1,46 +1,41 @@
 """E8: which defense survives which attack? Heatmaps of final clean accuracy and of backdoor
 success (ASR), defense x (attack, malicious fraction).
 
-    python analysis/e8.py   ->  figures/e8_accuracy.png, figures/e8_asr.png, figures/e8_summary.csv
+    python analysis/e8.py [--tag cifar]  ->  figures/e8_accuracy.png, figures/e8_asr.png, figures/e8_summary.csv
 """
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import FIGS, RUNS  # noqa: E402
+from common import FIGS, describe, grid_runs, out_name, parse_args, prefix  # noqa: E402
 
 DEFENSES = ["fedavg", "median", "trimmed", "krum", "multikrum", "normclip", "fltrust"]
 ATTACKS = ["labelflip", "signflip", "backdoor", "alie", "adaptive"]
 FRACS = ["f10", "f20", "f30"]
 
 
-def load(prefix: str = "e8") -> pd.DataFrame:
-    rows = []
-    for d in RUNS.glob(f"*_{prefix}_*"):
-        if not (d / "meta.json").exists():
-            continue
-        name = yaml.safe_load((d / "config.yaml").read_text())["name"]
-        _, defense, attack, frac = name.split("_")
-        meta = json.loads((d / "meta.json").read_text())
-        m = pd.read_json(d / "metrics.jsonl", lines=True)
-        last = m.dropna(subset=["test_acc"]).iloc[-1]
-        rows.append({"defense": defense, "attack": attack, "frac": frac, "run_id": meta["run_id"],
-                     "acc": float(meta["final_test_acc"]), "diverged": bool(meta.get("diverged", False)),
+def load(pfx: str = "e8") -> tuple[pd.DataFrame, dict | None]:
+    rows, cfg0 = [], None
+    for r in grid_runs(pfx):
+        defense, attack, frac = r.parts
+        cfg0 = cfg0 or r.cfg
+        last = r.metrics().dropna(subset=["test_acc"]).iloc[-1]
+        rows.append({"defense": defense, "attack": attack, "frac": frac, "seed": r.seed, "run_id": r.meta["run_id"],
+                     "acc": float(r.meta["final_test_acc"]), "diverged": bool(r.meta.get("diverged", False)),
                      "asr": float(last["asr"]) if "asr" in last else np.nan})
-    return pd.DataFrame(rows)
+    return pd.DataFrame(rows), cfg0
 
 
 def heatmap(df: pd.DataFrame, value: str, attacks: list[str], title: str, out: Path, cmap: str) -> None:
-    cols = [(a, f) for a in attacks for f in FRACS]
+    fracs = sorted((f for f in df.frac.unique() if f != "f0"), key=lambda f: int(f[1:])) or FRACS
+    cols = [(a, f) for a in attacks for f in fracs]
     grid = np.full((len(DEFENSES), len(cols)), np.nan)
     div = np.zeros_like(grid, dtype=bool)
     for i, dfn in enumerate(DEFENSES):
@@ -66,20 +61,23 @@ def heatmap(df: pd.DataFrame, value: str, attacks: list[str], title: str, out: P
     plt.close(fig)
 
 
-def main() -> None:
-    df = load()
+def main(argv: list[str] | None = None) -> None:
+    tag = parse_args(__doc__, argv).tag
+    df, cfg0 = load(prefix("e8", tag))
     if df.empty:
         raise SystemExit("no finished E8 runs")
     FIGS.mkdir(exist_ok=True)
-    df.sort_values(["defense", "attack", "frac"]).to_csv(FIGS / "e8_summary.csv", index=False)
-    heatmap(df, "acc", ATTACKS, "E8: final clean accuracy (20 clients, Dirichlet 0.5)",
-            FIGS / "e8_accuracy.png", "viridis")
+    df.sort_values(["defense", "attack", "frac", "seed"]).to_csv(out_name("e8", "summary", tag, "csv"), index=False)
+    sp = cfg0["split"]
+    skew = f"Dirichlet {sp['alpha']}" if sp["kind"] == "dirichlet" else sp["kind"]
+    where = f"{describe(cfg0, epochs=False)}, {skew}, {df.seed.nunique()} seed(s)"
+    heatmap(df, "acc", ATTACKS, f"E8: final clean accuracy ({where})", out_name("e8", "accuracy", tag), "viridis")
     heatmap(df, "asr", ["backdoor", "adaptive"], "E8: backdoor success rate (lower is better)",
-            FIGS / "e8_asr.png", "magma_r")
-    base = df[df.attack == "none"].set_index("defense")["acc"]
+            out_name("e8", "asr", tag), "magma_r")
+    base = df[df.attack == "none"].groupby("defense")["acc"].mean()
     print("clean accuracy with no attacker:")
     print(base.reindex(DEFENSES).round(4).to_string())
-    print(f"{len(df)} runs; wrote figures/e8_accuracy.png, figures/e8_asr.png")
+    print(f"{len(df)} runs; wrote {out_name('e8', 'accuracy', tag)}, {out_name('e8', 'asr', tag)}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,13 @@
+# E1 (FEMNIST): centralized reference trained on the writers the federation uses.
+# femnist400 = the first 400 writers (by sha256 of the writer id): ~90k training samples.
+# Federation (femnist_grid.yaml): 200 clients, cohort 20 -> each round touches 10% of the clients, so 200
+# rounds of E = 1 are 20 passes of data; this run does 20 epochs on all 400 writers (an upper bound). Run:
+#   python -m dfl.baselines.centralized --config experiments/e1/femnist_centralized.yaml seed=0
+# Expected runtime: about 3 min per seed on one RTX PRO 6000; GPU cluster (or any machine with 8 GB RAM).
+base: ../cifar_base.yaml
+name: femnist_e1_centralized
+dataset: {name: femnist400}
+clients: {n: 200}
+split: {kind: natural, writers_per_client: 1}
+rounds: 20
+train: {model: femnist_cnn, local_epochs: 1, lr: 0.05}

@@ -1,0 +1,21 @@
+# E1 (FEMNIST, natural non-IID): FedAvg where each client is one real writer (LEAF).
+# 62 classes, 28x28; femnist400 = first 400 writers (the first 200 drawn by seed become clients,
+# ~225 train samples each, very different sizes and class mixes). cohort 20 of 200, K = 14, E = 1.
+# `iid` deals all 400 writers' samples out uniformly to 200 equal clients (~450 samples each): an IID
+# reference with the same model and participation (it holds twice the data per client of `natural`).
+#   python -m dfl.grid experiments/e1/femnist_grid.yaml ; python analysis/e1.py --tag femnist
+# First run downloads FEMNIST (~200 MB) and decodes it to datasets/femnist/ (a couple of minutes).
+# Expected runtime: 6 runs x about 3 min sequential on one RTX PRO 6000; GPU cluster.
+base: ../cifar_base.yaml
+name: femnist_e1
+seeds: [0, 1, 2]
+fixed:
+  dataset: {name: femnist400}
+  clients.n: 200
+  rounds: 200
+  train.model: femnist_cnn
+  train.local_epochs: 1
+axes:
+  split:
+    natural: {split.kind: natural, split.writers_per_client: 1}
+    iid: {split.kind: iid}

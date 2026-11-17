@@ -1,0 +1,12 @@
+# Live-demo act 4 (emulation): 20% backdoor attackers (boosted x3, model replacement), Dirichlet(0.5)
+# split. scripts/demo/demo.py varies aggregation.aggregator and aggregation.group_size (the SecAgg
+# group size g: robust rules then run across group sums, as in E6).
+base: ../spec_base.yaml
+name: demo_byz
+rounds: 10
+clients: {n: 20}
+round: {min_participants: 10}
+split: {kind: dirichlet, alpha: 0.5}
+train: {model: small_cnn, local_epochs: 1}
+attack: {name: backdoor, fraction: 0.2, params: {boost: 3.0}}
+device: cuda      # falls back to the CPU when there is no GPU

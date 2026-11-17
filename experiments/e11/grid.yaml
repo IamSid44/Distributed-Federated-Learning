@@ -1,10 +1,15 @@
-# E11 (stretch): async FedBuff vs sync FedAvg under the same speed and bandwidth profile.
+# E11 (stretch): async FedBuff vs sync FedAvg under the same speed, bandwidth and fault profile.
 # 20 clients: 4 run 5x slower, 4 run 2x slower. Every method gets about 600 client updates.
-#   sync       cohort 10, waits for all of it (round time = slowest member)
+#   sync       cohort 10, K = 8, fixed 30 s deadline (a lost client makes the round wait out the deadline)
 #   sync_os    over-selection: cohort 13, K = 10, adaptive deadline drops the slowest
 #   async_b10  FedBuff, 10 clients training at once, server step every 10 arrivals
 #   async_b5   FedBuff, server step every 5 arrivals (rounds = server steps, so 120)
-#   python -m dfl.grid experiments/e11/grid.yaml
+# Like-for-like: FedBuff uses the configured aggregator (fedavg, sample weights) on staleness-discounted
+# updates, and the same sim.* fault model, DP transforms and metrics rows as the synchronous Federation.
+#   clean   no faults
+#   faulty  10% of jobs lost per round/job (sim.dropout_prob) and client 5 crashes after step/round 30
+# The *_dp methods add central DP (clip + noise at the server) to a sync and an async method on clean runs.
+#   python -m dfl.grid experiments/e11/grid.yaml    (or: python -m dfl.exp E11);  python analysis/e11.py
 base: ../spec_base.yaml
 name: e11
 seeds: [0, 1, 2]
@@ -19,8 +24,8 @@ axes:
     sync:
       rounds: 60
       round.cohort_size: 10
-      round.min_participants: 10
-      round.deadline: {policy: fixed, fixed_s: 1000.0}
+      round.min_participants: 8
+      round.deadline: {policy: fixed, fixed_s: 30.0}
     sync_os:
       rounds: 60
       round.cohort_size: 13
@@ -35,3 +40,22 @@ axes:
       round.min_participants: 1
       eval.every: 4
       async: {enabled: true, concurrency: 10, buffer: 5}
+  cond:
+    clean: null
+    faulty: {sim.dropout_prob: 0.1, sim.crash: {5: 30}}
+extra:
+  - {method: sync_dp, cond: clean}
+  - {method: async_b10_dp, cond: clean}
+extra_axes:
+  method:
+    sync_dp:
+      rounds: 60
+      round.cohort_size: 10
+      round.min_participants: 8
+      round.deadline: {policy: fixed, fixed_s: 30.0}
+      dp: {mode: central, clip: 1.0, sigma: 0.3}
+    async_b10_dp:
+      rounds: 60
+      round.min_participants: 1
+      async: {enabled: true, concurrency: 10, buffer: 10}
+      dp: {mode: central, clip: 1.0, sigma: 0.3}

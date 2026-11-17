@@ -8,8 +8,11 @@ out call is simply a lost message, which Raft already tolerates.
 
 `propose` resolves only when the entry is committed and applied to the round
 state machine, and only if the entry committed at that index is the one this
-leader proposed. If leadership is lost first, the caller gets NotLeader and
-must not assume the command took effect; the new leader recovers from the log.
+leader proposed and the state machine accepted it (else CommandRejected). If
+leadership is lost first, the caller gets NotLeader and must not assume the
+command took effect; the new leader recovers from the log. A timeout raises
+ProposeTimeout: the entry may still commit, so the caller re-reads the log.
+`wait_ready` lets a new leader wait for its no-op before it reads round state.
 """
 
 from __future__ import annotations
@@ -21,8 +24,10 @@ import time
 
 import grpc
 
-from dfl.coordinator.log import NotLeader, ReplicatedLog
+from dfl.coordinator.log import CommandRejected, NotLeader, ProposeTimeout, ReplicatedLog, emit_applied
 from dfl.coordinator.state import RoundStateMachine
+from dfl.net.routes import resolve
+from dfl.obs import emit
 from dfl.proto import fl_pb2 as pb
 from dfl.proto import raft_pb2 as rpb
 from dfl.proto import raft_pb2_grpc as rrpc
@@ -93,7 +98,8 @@ class RaftLog(ReplicatedLog, rrpc.RaftServicer):
         self.rpc_timeout_s = rpc_timeout_s
         self.propose_timeout_s = propose_timeout_s
         self._pending: dict[int, tuple[int, asyncio.Future]] = {}
-        self._channels = {p: grpc.aio.insecure_channel(a) for p, a in raft_addrs.items() if p != node_id}
+        self._channels = {p: grpc.aio.insecure_channel(resolve(a)) for p, a in raft_addrs.items()
+                          if p != node_id}
         self._stubs = {p: rrpc.RaftStub(ch) for p, ch in self._channels.items()}
         self._server: grpc.aio.Server | None = None
         self._ticker: asyncio.Task | None = None
@@ -126,7 +132,19 @@ class RaftLog(ReplicatedLog, rrpc.RaftServicer):
             return await asyncio.wait_for(fut, self.propose_timeout_s)
         except TimeoutError as e:
             self._pending.pop(idx, None)
-            raise NotLeader(self.leader_hint) from e
+            raise ProposeTimeout(idx, self.leader_hint) from e
+
+    async def wait_ready(self) -> None:
+        """Wait until this leader's no-op committed and everything up to it is applied (B3).
+        Raises NotLeader if leadership is lost first, ProposeTimeout if it takes too long."""
+        term = self.core.term
+        end = time.monotonic() + self.propose_timeout_s
+        while not self.core.ready():
+            if not self.is_leader or self.core.term != term:
+                raise NotLeader(self.leader_hint)
+            if time.monotonic() > end:
+                raise ProposeTimeout(self.core.noop_index, self.leader_hint)
+            await asyncio.sleep(0.01)
 
     # ------------------------------------------------------------------ lifecycle
     async def start(self, port: int) -> None:
@@ -163,18 +181,26 @@ class RaftLog(ReplicatedLog, rrpc.RaftServicer):
                 asyncio.create_task(self._send(dst, msg))
             # Replies are returned as RPC responses in _handle; none should reach here.
         for idx, entry in self.core.take_committed():
+            ok, cmd = True, None
             if entry.command:
-                self.sm.apply(idx, pb.RoundCommand.FromString(entry.command))
+                cmd = pb.RoundCommand.FromString(entry.command)
+                ok = self.sm.apply(idx, cmd)
+            emit_applied(self.node_id, self.sm, idx, cmd, ok)
             waiter = self._pending.pop(idx, None)
             if waiter is not None:
                 term, fut = waiter
                 if not fut.done():
-                    if entry.term == term:
-                        fut.set_result(idx)
-                    else:  # our entry was overwritten by another leader's
+                    if entry.term != term:  # our entry was overwritten by another leader's
                         fut.set_exception(NotLeader(self.leader_hint))
+                    elif not ok:  # committed, but a no-op: it must not be acted on (B1)
+                        fut.set_exception(CommandRejected(idx, self.sm.rejected[-1][1]))
+                    else:
+                        fut.set_result(idx)
         if self.core.role != self._last_role:
             log.info("raft %s: %s -> %s (term %d)", self.node_id, self._last_role, self.core.role, self.term)
+            emit.emit("raft", node=self.node_id, role=self.core.role.value, prev=self._last_role.value,
+                      term=self.term, leader=self.core.leader_id, last_index=self.core.last_index,
+                      commit_index=self.core.commit_index)
             self._last_role = self.core.role
             self.role_changed.set()
         if self.core.role != Role.LEADER and self._pending:

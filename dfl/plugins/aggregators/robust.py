@@ -18,12 +18,16 @@ so a new leader recomputes the same bytes.
 
 from __future__ import annotations
 
+import logging
 import math
 from typing import ClassVar
 
 import torch
 
 from dfl.interfaces import Aggregator, Delta, RoundContext, WeightedInput
+
+log = logging.getLogger(__name__)
+_warned: set[tuple[int, int]] = set()  # (m, f) pairs already reported, so a long run warns once
 
 
 def _stack(inputs: list[WeightedInput]) -> torch.Tensor:
@@ -37,6 +41,7 @@ def _out(x: torch.Tensor, like: WeightedInput) -> Delta:
 
 class CoordinateMedian(Aggregator):
     name: ClassVar[str] = "median"
+    needs_individual_updates: ClassVar[bool] = True
 
     def aggregate(self, inputs: list[WeightedInput], ctx: RoundContext) -> Delta:
         X = _stack(inputs)
@@ -49,6 +54,7 @@ class CoordinateMedian(Aggregator):
 
 class TrimmedMean(Aggregator):
     name: ClassVar[str] = "trimmed_mean"
+    needs_individual_updates: ClassVar[bool] = True
 
     def __init__(self, beta: float = 0.1):
         if not 0 <= beta < 0.5:
@@ -76,18 +82,36 @@ def _krum_scores(X: torch.Tensor, f: int) -> torch.Tensor:
 
 
 class Krum(Aggregator):
+    """Krum / Multi-Krum. The guarantee of Blanchard et al. needs m >= 2f + 3 inputs (m > 2f + 2).
+    When fewer inputs arrive the rule still runs (f is clamped to m - 3 so the score is defined), but
+    the Byzantine bound no longer holds: that is logged as a warning and recorded in ctx.extra as
+    krum_guarantee=False (with krum_m, krum_f, krum_f_requested) instead of failing silently."""
+
     name: ClassVar[str] = "krum"
+    needs_individual_updates: ClassVar[bool] = True
 
     def __init__(self, f: int | None = None, multi: int = 1, f_frac: float = 0.3):
         self.f, self.multi, self.f_frac = f, multi, f_frac
 
+    def _requested_f(self, m: int) -> int:
+        return self.f if self.f is not None else int(math.floor(self.f_frac * m))
+
     def _f(self, m: int) -> int:
-        f = self.f if self.f is not None else int(math.floor(self.f_frac * m))
-        return max(0, min(f, m - 3))
+        return max(0, min(self._requested_f(m), m - 3))
+
+    def _note_guarantee(self, m: int, ctx: RoundContext) -> None:
+        f_req = self._requested_f(m)
+        ok = m > 2 * f_req + 2
+        ctx.extra.update(krum_guarantee=ok, krum_m=m, krum_f=self._f(m) if m >= 3 else 0, krum_f_requested=f_req)
+        if not ok and (m, f_req) not in _warned:
+            _warned.add((m, f_req))
+            log.warning("Krum: %d inputs with f=%d does not satisfy m > 2f+2; the Byzantine guarantee does not "
+                        "hold (f clamped to %d)", m, f_req, self._f(m) if m >= 3 else 0)
 
     def aggregate(self, inputs: list[WeightedInput], ctx: RoundContext) -> Delta:
         X = _stack(inputs)
         m = X.shape[0]
+        self._note_guarantee(m, ctx)
         if m < 3:
             return _out(X.mean(dim=0), inputs[0])
         scores = _krum_scores(X, self._f(m))
@@ -105,6 +129,7 @@ class NormClip(Aggregator):
     whose update already fits under the bound."""
 
     name: ClassVar[str] = "normclip"
+    needs_individual_updates: ClassVar[bool] = True
 
     def __init__(self, bound: float | None = None):
         self.bound = bound
@@ -124,6 +149,7 @@ class FLTrust(Aggregator):
     """Needs the server's own update on a small clean root dataset in ctx.extra['server_update']."""
 
     name: ClassVar[str] = "fltrust"
+    needs_individual_updates: ClassVar[bool] = True
 
     def aggregate(self, inputs: list[WeightedInput], ctx: RoundContext) -> Delta:
         g0 = ctx.extra.get("server_update")

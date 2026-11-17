@@ -1,0 +1,16 @@
+# Isolate the leader's node for 10 s (blackhole: connections hang, data is held and delivered
+# late after the heal). Needs >= 2 hosts to cut the leader's outgoing Raft traffic too; on one host
+# only the links into the leader are cut (the engine logs `degraded`). Locally: --hosts 3.
+name: partition_leader
+seed: 2
+timeline:
+  - at_round: 2
+    action: partition
+    target: leader
+    mode: blackhole
+    for: 10
+  - at_round: 5
+    action: partition
+    target: leader
+    mode: reject           # RST every connection: callers fail fast instead of timing out
+    for: 6

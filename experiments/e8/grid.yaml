@@ -1,10 +1,11 @@
 # E8: which defense survives which attack, at which malicious fraction?
 # 20 clients, all participate (K = 10), small CNN, 20 rounds, Dirichlet(0.5) label skew so
 # the clean-accuracy cost of each defense under non-IID data shows up too.
-#   python -m dfl.grid experiments/e8/grid.yaml
+#   python -m dfl.grid experiments/e8/grid.yaml   # or: python -m dfl.exp E8
+# fltrust draws its clean root set from the test set (carved out of evaluation), disjoint from every client shard.
 base: ../spec_base.yaml
 name: e8
-seeds: [0]
+seeds: [0, 1, 2]   # three seeds: one seed cannot separate a defense's accuracy cost from noise
 fixed:
   clients.n: 20
   round.min_participants: 10

@@ -5,6 +5,7 @@ Splits:
   dirichlet      label skew, per-class proportions ~ Dir(alpha)   (Hsu et al. 2019)
   pathological   label skew, each client gets `classes_per_client` label shards (McMahan et al. 2017)
   quantity       IID labels, client sizes ~ Dir(beta)             (for weighted vs unweighted, E2)
+  natural        each client = `writers_per_client` whole writers (FEMNIST); the data's own non-IID
 
 A split is a list of index arrays, one per client, plus a manifest whose hash
 identifies it. Every run logs that hash, so two runs on "the same split" can be
@@ -113,24 +114,74 @@ def quantity(
     sizes = np.maximum((p * n).astype(int), min_size)
     sizes[-1] = n - sizes[:-1].sum()
     if sizes[-1] < min_size:
-        raise RuntimeError("quantity split left the last client too small; lower beta or n_clients")
+        # Many clients (e.g. N = 100): flooring tiny shares up to min_size overshoots n. Give every
+        # client min_size first and share out the rest in proportion to p (the case above is unchanged).
+        if n < n_clients * min_size:
+            raise RuntimeError("quantity split: n_clients * min_size exceeds the number of samples")
+        extra = np.floor(p * (n - n_clients * min_size)).astype(int)
+        sizes = min_size + extra
+        sizes[np.argmax(sizes)] += n - sizes.sum()
     perm = rng.permutation(n)
     out = np.split(perm, np.cumsum(sizes)[:-1])
     return Split("quantity", {"beta": beta}, [np.sort(o) for o in out])
+
+
+def natural(
+    groups: np.ndarray, n_clients: int, writers_per_client: int, rng: np.random.Generator, min_size: int = 10
+) -> Split:
+    """Each client owns `writers_per_client` whole groups (writers) drawn without replacement.
+
+    groups[i] is the group (writer) of sample i. Groups with fewer than `min_size` samples are
+    never used. The chosen groups are a seeded random subset, so the split is not a partition when
+    n_clients * writers_per_client is below the number of groups: the other writers are unused.
+    """
+    ids, counts = np.unique(groups, return_counts=True)
+    usable = ids[counts >= min_size]
+    need = n_clients * writers_per_client
+    if need > len(usable):
+        raise RuntimeError(
+            f"natural split needs {need} writers ({n_clients} clients x {writers_per_client}) "
+            f"but only {len(usable)} have >= {min_size} samples"
+        )
+    deal = rng.permutation(usable)[:need].reshape(n_clients, writers_per_client)
+    order = np.argsort(groups, kind="stable")
+    sorted_groups = groups[order]
+    out = []
+    for mine in deal:
+        parts = [order[np.searchsorted(sorted_groups, g, "left") : np.searchsorted(sorted_groups, g, "right")]
+                 for g in mine]
+        out.append(np.sort(np.concatenate(parts)))
+    return Split("natural", {"writers_per_client": writers_per_client, "min_size": min_size}, out)
+
+
+def groups_for_dataset(name: str) -> np.ndarray:
+    """Natural group (writer) of each training sample of dataset `name`."""
+    if name.startswith("femnist"):
+        from dfl.data.femnist import train_groups
+
+        return train_groups(name)
+    raise KeyError(f"dataset {name!r} has no natural groups; split.kind natural needs femnist")
 
 
 def split_for_run(cfg: dict[str, Any], labels: np.ndarray) -> Split:
     """The split a run uses. Emulation and deployment both call this, so they agree."""
     from dfl.common.seeds import rng
 
-    return make_split(cfg["split"], labels, int(cfg["clients"]["n"]), rng(int(cfg["seed"]), "split"))
+    groups = groups_for_dataset(cfg["dataset"]["name"]) if cfg["split"]["kind"] == "natural" else None
+    return make_split(cfg["split"], labels, int(cfg["clients"]["n"]), rng(int(cfg["seed"]), "split"), groups)
 
 
 def client_id(index: int) -> str:
     return f"c{index:03d}"
 
 
-def make_split(cfg: dict[str, Any], labels: np.ndarray, n_clients: int, rng: np.random.Generator) -> Split:
+def make_split(
+    cfg: dict[str, Any],
+    labels: np.ndarray,
+    n_clients: int,
+    rng: np.random.Generator,
+    groups: np.ndarray | None = None,
+) -> Split:
     kind = cfg["kind"]
     if kind == "iid":
         return iid(labels, n_clients, rng)
@@ -140,4 +191,10 @@ def make_split(cfg: dict[str, Any], labels: np.ndarray, n_clients: int, rng: np.
         return pathological(labels, n_clients, int(cfg.get("classes_per_client", 2)), rng)
     if kind == "quantity":
         return quantity(labels, n_clients, float(cfg.get("beta", 0.5)), rng)
+    if kind == "natural":
+        if groups is None:
+            raise ValueError("split.kind natural needs per-sample groups (writer ids)")
+        if len(groups) != len(labels):
+            raise ValueError("groups and labels must have one entry per training sample")
+        return natural(groups, n_clients, int(cfg.get("writers_per_client", 1)), rng, int(cfg.get("min_size", 10)))
     raise KeyError(f"unknown split kind {kind!r}")

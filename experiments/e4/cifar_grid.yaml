@@ -1,0 +1,35 @@
+# E4 (CIFAR-10): how do stragglers and crashes affect progress? Emulation with the simulated clock:
+# client time = samples * E / samples_per_s * slowdown + transfer. N = 50 clients (1000 samples each),
+# E = 2, 4000 samples/s: an honest client needs 0.5 s compute + 0.22 s transfer = 0.72 s. With fixed
+# T = 1.2 s a 3x straggler (1.72 s) misses T but makes the single extension (1.8 s) when fewer than K
+# have arrived by T, a 5x straggler (2.72 s) is always rejected as late.
+# 20% stragglers = clients 40..49 (slowdown 1 / 3 / 5); 10% crash = clients 0..4 die at rounds 20,
+# 30, 40, 50, 60 (the coordinator learns of each from a missed heartbeat and stops selecting it).
+# Cohort 20 of 50, K in {10, 14, 18}; Dirichlet(0.5) labels, so losing stragglers also biases the data.
+# Reported: accuracy vs simulated wall clock, rounds aborted, late rejections.
+#   python -m dfl.grid experiments/e4/cifar_grid.yaml ; python analysis/e4.py --tag cifar
+# Expected runtime: 54 runs x about 5 min sequential (100 rounds x 20 clients x 64 steps) on one RTX PRO
+# 6000, about 4.5 h; 3-5x less with emulation.batched. Target hardware: GPU cluster.
+base: ../cifar_base.yaml
+name: cifar_e4
+seeds: [0, 1, 2]
+fixed:
+  clients.n: 50
+  rounds: 100
+  eval.every: 2
+  split.kind: dirichlet
+  split.alpha: 0.5
+  round.cohort_size: 20
+  round.deadline: {policy: fixed, fixed_s: 1.2}
+axes:
+  k:
+    k10: {round.min_participants: 10}
+    k14: {round.min_participants: 14}
+    k18: {round.min_participants: 18}
+  slow:
+    s1: null
+    s3: {sim.slowdown: {40: 3.0, 41: 3.0, 42: 3.0, 43: 3.0, 44: 3.0, 45: 3.0, 46: 3.0, 47: 3.0, 48: 3.0, 49: 3.0}}
+    s5: {sim.slowdown: {40: 5.0, 41: 5.0, 42: 5.0, 43: 5.0, 44: 5.0, 45: 5.0, 46: 5.0, 47: 5.0, 48: 5.0, 49: 5.0}}
+  crash:
+    none: null
+    c20: {sim.crash: {0: 20, 1: 30, 2: 40, 3: 50, 4: 60}}

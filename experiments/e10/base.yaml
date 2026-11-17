@@ -1,0 +1,29 @@
+# E10 shared settings: federated LoRA fine-tuning of Qwen2.5 on Dolly-15k, domain = Dolly category.
+# Run with dfl.fedlora.run (not dfl.emulation.run):
+#   python -m dfl.fedlora.run --config experiments/e10/base.yaml fedlora.method=ffa
+name: e10
+seed: 0
+device: cuda
+rounds: 30
+clients: {n: 24}
+split: {kind: dirichlet, alpha: 0.5}
+round:
+  cohort_size: 8
+  min_participants: 6
+  deadline: {policy: fixed, fixed_s: 1.0e9}   # E10 studies aggregation, not stragglers
+aggregation: {weighting: samples}
+sim: {bandwidth_Bps: 12.5e6, latency_s: 0.05, dropout_prob: 0.0}
+fedlora:
+  model: Qwen/Qwen2.5-0.5B
+  method: naive
+  rank: 16
+  alpha: 32
+  max_len: 512
+  data: dolly
+  eval_per_category: 100
+  local_steps: 20
+  batch_size: 8
+  lr: 2.0e-4
+  eval_every: 5
+  rouge_n: 50
+  bytes_per_param: 2

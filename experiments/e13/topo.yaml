@@ -1,0 +1,43 @@
+# E13 part 1: coordinator-free learning. How does the gossip topology trade messages for accuracy?
+# D-PSGD (sync) on CIFAR-10, Dirichlet(0.5) label skew, N in {16, 64, 256}, five topologies, 3 seeds.
+# Each step: 5 local SGD steps (batch 32) on every node, then one Metropolis mixing X <- W X.
+# Async AD-PSGD runs on two topologies at N = 64 as extras.
+#   python -m dfl.gossip.run --config experiments/e13/topo.yaml [--dry-run]
+#   python analysis/e13.py
+# Hardware: GPU cluster (2x RTX PRO 6000). emulation.batched trains all N nodes in one vmapped step;
+# state X is N x 0.19M floats (about 200 MB at N = 256). Rough cost: 45 sync runs x 300 steps,
+# a few minutes each at N <= 64, about 10-15 min at N = 256 on one GPU (async runs are sequential
+# per node and slower). A GPU laptop handles N <= 64.
+base: ../cifar_base.yaml
+name: e13_topo
+seeds: [0, 1, 2]
+fixed:
+  split.kind: dirichlet
+  split.alpha: 0.5
+  round.cohort_size: null
+  round.min_participants: 1
+  train.lr: 0.05
+  eval.every: 10
+  gossip.steps: 300
+  gossip.local_steps: 5
+  gossip.degree: 4
+  gossip.eval_nodes: 8
+axes:
+  topo:
+    ring: {gossip.topology: ring}
+    torus: {gossip.topology: torus}
+    regular4: {gossip.topology: regular, gossip.degree: 4}
+    exponential: {gossip.topology: exponential}
+    complete: {gossip.topology: complete}
+  n:
+    n16: {clients.n: 16}
+    n64: {clients.n: 64}
+    n256: {clients.n: 256}
+  mode:
+    sync: {gossip.mode: sync}
+extra:
+  - {topo: ring, n: n64, mode: async}
+  - {topo: exponential, n: n64, mode: async}
+extra_axes:
+  mode:
+    async: {gossip.mode: async}

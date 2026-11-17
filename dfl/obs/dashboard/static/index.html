@@ -1,0 +1,470 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DFL Live Dashboard</title>
+<style>
+:root {
+  --bg: #f4f5f7; --panel: #ffffff; --ink: #14171c; --muted: #566070; --line: #d5d9e0; --soft: #eceff3;
+  --ok: #1d7f45; --ok-bg: #dff3e6; --bad: #c0302f; --bad-bg: #fbe1e0; --warn: #9a6400; --warn-bg: #fdf0cf;
+  --idle: #5b6573; --idle-bg: #e6e9ee; --accent: #1f6fb8;
+  --ph-keys: #7c5cbf; --ph-collecting: #2f78c4; --ph-survivors: #1b9a8e; --ph-aggregated: #cf8a0f;
+  --ph-committed: #1d8f4e; --ph-aborted: #cc3a3a; --fault: #c0302f; --fault-fill: rgba(192, 48, 47, .14);
+  --grid: #d9dde4; --shadow: 0 1px 2px rgba(0, 0, 0, .06);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --bg: #0e1116; --panel: #171b22; --ink: #eef1f5; --muted: #9aa5b5; --line: #2b323d; --soft: #202632;
+    --ok: #4cc47c; --ok-bg: #12301f; --bad: #ff6b6a; --bad-bg: #3a1618; --warn: #f0b94a; --warn-bg: #36290c;
+    --idle: #a3adbb; --idle-bg: #262d38; --accent: #5aa8ee;
+    --ph-keys: #a487e6; --ph-collecting: #58a0ee; --ph-survivors: #3cc4b6; --ph-aggregated: #eca93a;
+    --ph-committed: #4cc47c; --ph-aborted: #ff6b6a; --fault: #ff6b6a; --fault-fill: rgba(255, 107, 106, .16);
+    --grid: #2b323d; --shadow: none;
+  }
+}
+:root[data-theme="dark"] {
+  --bg: #0e1116; --panel: #171b22; --ink: #eef1f5; --muted: #9aa5b5; --line: #2b323d; --soft: #202632;
+  --ok: #4cc47c; --ok-bg: #12301f; --bad: #ff6b6a; --bad-bg: #3a1618; --warn: #f0b94a; --warn-bg: #36290c;
+  --idle: #a3adbb; --idle-bg: #262d38; --accent: #5aa8ee;
+  --ph-keys: #a487e6; --ph-collecting: #58a0ee; --ph-survivors: #3cc4b6; --ph-aggregated: #eca93a;
+  --ph-committed: #4cc47c; --ph-aborted: #ff6b6a; --fault: #ff6b6a; --fault-fill: rgba(255, 107, 106, .16);
+  --grid: #2b323d; --shadow: none;
+}
+* { box-sizing: border-box; }
+html { color-scheme: light dark; }
+body { margin: 0; background: var(--bg); color: var(--ink); font: 17px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+header { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 20px; padding: 14px 20px 6px; }
+h1 { font-size: 24px; margin: 0; letter-spacing: .2px; }
+.sub { color: var(--muted); font-size: 15px; }
+.spacer { flex: 1; }
+.pill { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px; border-radius: 999px; font-weight: 600; font-size: 15px; border: 1px solid var(--line); background: var(--panel); }
+.pill .dot { width: 11px; height: 11px; border-radius: 50%; background: var(--idle); }
+.pill.live .dot { background: var(--ok); } .pill.down .dot { background: var(--bad); } .pill.wait .dot { background: var(--warn); }
+button { font: inherit; font-size: 15px; color: var(--ink); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 4px 12px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; padding: 8px 20px 4px; }
+.tile { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 8px 14px; box-shadow: var(--shadow); }
+.tile .k { color: var(--muted); font-size: 14px; text-transform: uppercase; letter-spacing: .6px; }
+.tile .v { font-size: 30px; font-weight: 700; line-height: 1.15; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.tile .v small { font-size: 16px; font-weight: 500; color: var(--muted); }
+main { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 12px; padding: 12px 20px 24px; }
+section { background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 16px 14px; box-shadow: var(--shadow); min-width: 0; }
+section h2 { font-size: 18px; margin: 0 0 8px; display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap; }
+section h2 .note { font-size: 14px; font-weight: 400; color: var(--muted); }
+.c5 { grid-column: span 5; } .c7 { grid-column: span 7; } .c12 { grid-column: span 12; }
+@media (max-width: 1100px) { .c5, .c7 { grid-column: span 12; } main { padding: 12px 16px 24px; } header, .tiles { padding-left: 16px; padding-right: 16px; } }
+.empty { color: var(--muted); font-style: italic; padding: 8px 0; }
+
+/* cluster */
+.groupname { color: var(--muted); font-size: 14px; text-transform: uppercase; letter-spacing: .6px; margin: 8px 0 6px; }
+.nodes { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
+.node { border: 2px solid var(--line); border-radius: 10px; padding: 8px 10px; background: var(--soft); }
+.node.leader { border-color: var(--warn); background: var(--warn-bg); }
+.node.dead, .node.unreachable { border-color: var(--bad); background: var(--bad-bg); }
+.node.paused { border-style: dashed; border-color: var(--warn); }
+.node .top { display: flex; flex-wrap: wrap; align-items: center; gap: 2px 8px; font-weight: 700; overflow-wrap: anywhere; }
+.node .crown { color: var(--warn); font-size: 22px; line-height: 1; }
+.node .st { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; font-size: 14px; font-weight: 600; }
+.node .st i { width: 11px; height: 11px; border-radius: 50%; background: var(--idle); display: inline-block; }
+.node.alive .st i { background: var(--ok); } .node.dead .st i, .node.unreachable .st i { background: var(--bad); } .node.paused .st i { background: var(--warn); }
+.node .row { display: flex; justify-content: space-between; color: var(--muted); font-size: 15px; font-variant-numeric: tabular-nums; }
+.node .row b { color: var(--ink); font-weight: 600; }
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { border: 1px solid var(--line); background: var(--soft); border-radius: 8px; padding: 2px 8px; font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.chip.ok { background: var(--ok-bg); border-color: var(--ok); } .chip.bad { background: var(--bad-bg); border-color: var(--bad); } .chip.dup { background: var(--idle-bg); }
+
+/* timeline & charts */
+.legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0 0 6px; font-size: 14px; color: var(--muted); }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 14px; height: 14px; border-radius: 3px; display: inline-block; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { fill: var(--muted); font: 13px system-ui, sans-serif; }
+svg text.strong { fill: var(--ink); font-weight: 600; font-size: 14px; }
+svg .grid { stroke: var(--grid); stroke-width: 1; }
+.charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
+@media (max-width: 800px) { .charts { grid-template-columns: 1fr; } }
+.big { font-size: 28px; font-weight: 700; font-variant-numeric: tabular-nums; }
+
+/* submissions */
+.bars { display: grid; grid-template-columns: auto 1fr auto; gap: 6px 12px; align-items: center; }
+.bars .bar { height: 18px; background: var(--soft); border-radius: 4px; overflow: hidden; }
+.bars .bar i { display: block; height: 100%; border-radius: 4px; }
+.bars .n { font-variant-numeric: tabular-nums; font-weight: 700; text-align: right; min-width: 3ch; }
+.sub2 { margin-top: 10px; color: var(--muted); font-size: 15px; }
+
+/* checks */
+.checks { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; }
+.check { border: 2px solid var(--line); border-radius: 10px; padding: 8px 10px; background: var(--soft); outline: none; }
+.check:focus-visible { box-shadow: 0 0 0 3px var(--accent); }
+.check .h { display: flex; align-items: center; gap: 8px; font-weight: 700; }
+.check .badge { margin-left: auto; font-size: 14px; padding: 1px 10px; border-radius: 999px; font-weight: 700; }
+.check .t { color: var(--muted); font-size: 14px; }
+.check .d { font-size: 14px; margin-top: 4px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.check.pass { border-color: var(--ok); } .check.pass .badge { background: var(--ok-bg); color: var(--ok); }
+.check.fail { border-color: var(--bad); background: var(--bad-bg); } .check.fail .badge { background: var(--bad); color: #fff; }
+.check.inconclusive { border-color: var(--warn); } .check.inconclusive .badge { background: var(--warn-bg); color: var(--warn); }
+.check.na .badge { background: var(--idle-bg); color: var(--idle); }
+.sumline { font-weight: 600; font-size: 15px; display: flex; gap: 14px; }
+.sumline .ok { color: var(--ok); } .sumline .bad { color: var(--bad); } .sumline .warn { color: var(--warn); }
+
+/* events */
+.log { max-height: 440px; overflow: auto; font: 13.5px/1.35 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; border-top: 1px solid var(--line); }
+.log div { padding: 3px 4px; border-bottom: 1px solid var(--soft); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.log .ts { color: var(--muted); } .log .st { display: inline-block; min-width: 7ch; font-weight: 700; color: var(--accent); }
+.log .nd { font-weight: 600; }
+select { font: inherit; font-size: 14px; background: var(--panel); color: var(--ink); border: 1px solid var(--line); border-radius: 6px; padding: 2px 6px; }
+#tip { position: fixed; z-index: 10; max-width: min(560px, 90vw); background: var(--ink); color: var(--bg); padding: 8px 12px; border-radius: 8px; font-size: 14px; line-height: 1.35; white-space: pre-wrap; pointer-events: none; display: none; box-shadow: 0 4px 16px rgba(0, 0, 0, .3); }
+</style>
+</head>
+<body>
+<header>
+  <h1>DFL live dashboard</h1>
+  <span class="sub" id="runid"></span>
+  <span class="spacer"></span>
+  <span class="sub" id="clock"></span>
+  <span class="pill wait" id="conn"><span class="dot"></span><span id="conntxt">connecting</span></span>
+  <button id="theme" title="Cycle theme: auto, light, dark">Theme: auto</button>
+</header>
+<div class="tiles" id="tiles"></div>
+<main>
+  <section class="c5"><h2>Cluster <span class="note" id="clusternote"></span></h2><div id="cluster"></div></section>
+  <section class="c7"><h2>Round timeline <span class="note">phases per round; red bands are injected faults</span></h2>
+    <div class="legend" id="legend"></div><div id="timeline"></div></section>
+  <section class="c7"><h2>Accuracy <span class="note" id="accnote"></span></h2>
+    <div class="charts"><div id="acc_round"></div><div id="acc_time"></div></div></section>
+  <section class="c5"><h2>Submissions <span class="note">all rounds</span></h2><div id="subs"></div></section>
+  <section class="c7"><h2>Checkers <span class="sumline" id="checksum"></span></h2><div class="checks" id="checks"></div></section>
+  <section class="c5"><h2>Recent events <select id="evfilter"><option value="">all streams</option></select></h2><div class="log" id="log"></div></section>
+</main>
+<div id="tip"></div>
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const css = (v) => getComputedStyle(document.documentElement).getPropertyValue(v).trim();
+const PHASES = [["keys", "keys", "--ph-keys"], ["collecting", "collecting", "--ph-collecting"],
+  ["survivors_committed", "survivors", "--ph-survivors"], ["aggregated", "aggregated", "--ph-aggregated"],
+  ["committed", "committed", "--ph-committed"], ["aborted", "aborted", "--ph-aborted"]];
+const PH_VAR = Object.fromEntries(PHASES.map((p) => [p[0], p[2]]));
+const MAX_ROWS = 14, MAX_RECENT = 300, SHOW_EVENTS = 90;
+
+let S = emptyState();
+let srv = { ts: Date.now() / 1000, perf: performance.now() };
+let ws = null, backoff = 500, dirty = true, evFilter = "";
+
+function emptyState() {
+  return { seq: -1, clock: "wall", cluster: {}, nodes: {}, rounds: {}, checks: {}, faults: {}, accuracy: [], recent: [] };
+}
+
+/* ------------------------------------------------------------ connection */
+function setConn(kind, txt) {
+  $("conn").className = "pill " + kind;
+  $("conntxt").textContent = txt;
+}
+function connect() {
+  setConn("wait", "connecting");
+  try { ws = new WebSocket((location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/ws"); }
+  catch (e) { return retry(); }
+  ws.onopen = () => { backoff = 500; setConn("live", "live"); };
+  ws.onmessage = (m) => { try { onMessage(JSON.parse(m.data)); } catch (e) { console.error(e); } };
+  ws.onclose = retry;
+  ws.onerror = () => { try { ws.close(); } catch (e) { /* closing anyway */ } };
+}
+function retry() {
+  setConn("down", "reconnecting");
+  setTimeout(connect, backoff);
+  backoff = Math.min(backoff * 1.7, 5000);
+}
+function onMessage(m) {
+  if (m.server_ts) srv = { ts: m.server_ts, perf: performance.now() };
+  if (m.clock) S.clock = m.clock;
+  if (m.type === "snapshot") {
+    const keep = S.clock;
+    S = Object.assign(emptyState(), { clock: keep }, m);
+    delete S.type;
+  } else if (m.type === "diff") {
+    if (m.seq <= S.seq) return;
+    S.seq = m.seq;
+    for (const [sec, val] of Object.entries(m.set || {})) {
+      if (sec === "cluster") S.cluster = val; else Object.assign(S[sec] = S[sec] || {}, val);
+    }
+    for (const [sec, vals] of Object.entries(m.append || {})) (S[sec] = S[sec] || []).push(...vals);
+    const evs = m.events || (m.event ? [m.event] : []);
+    if (evs.length) { S.recent.push(...evs); if (S.recent.length > MAX_RECENT) S.recent.splice(0, S.recent.length - MAX_RECENT); }
+  }
+  dirty = true;
+}
+/* "now" in event-timestamp units: ticks in wall mode, frozen at the last event in replay */
+function nowTs() {
+  if (S.clock === "wall" && !(S.cluster || {}).finished) return srv.ts + (performance.now() - srv.perf) / 1000;
+  return (S.cluster || {}).now || 0;
+}
+
+/* ------------------------------------------------------------ helpers */
+const fmtT = (ts) => { if (!ts) return "--:--:--"; const d = new Date(ts * 1000); const p = (n, w = 2) => String(n).padStart(w, "0"); return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}.${p(d.getMilliseconds(), 3)}`; };
+const fmtDur = (s) => { s = Math.max(0, s); if (s < 60) return s.toFixed(s < 10 ? 1 : 0) + "s"; const m = Math.floor(s / 60); return m + "m" + String(Math.round(s - 60 * m)).padStart(2, "0") + "s"; };
+const pct = (x) => (x == null ? "-" : (100 * x).toFixed(1) + "%");
+const sameNode = (a, b) => !!a && !!b && (a === b || a.endsWith("_" + b) || b.endsWith("_" + a));
+const tipAttr = (t) => ` data-tip="${esc(t)}"`;
+
+/* ------------------------------------------------------------ tiles */
+function renderTiles() {
+  const c = S.cluster || {};
+  const open = c.open_round != null ? `R${c.open_round} <small>${esc(c.open_phase || "")}</small>` : (c.finished ? "done" : "idle");
+  const last = S.accuracy.length ? S.accuracy[S.accuracy.length - 1].test_acc : null;
+  const tiles = [
+    ["Round", open], ["Committed", `${c.committed_rounds ?? 0} <small>/ ${c.aborted_rounds ?? 0} aborted</small>`],
+    ["Test accuracy", pct(last)], ["Leader", c.leader ? `${esc(c.leader)} <small>t${c.leader_term ?? ""}</small>` : `<small>none${c.leaderless_s > 0.5 ? " for " + fmtDur(c.leaderless_s) : ""}</small>`],
+    ["Raft term", c.term ?? 0], ["Commit index", c.commit_index ?? 0], ["Elections", c.elections ?? 0],
+    ["Faults active", (c.faults_active || []).length], ["Events", c.events ?? 0],
+  ];
+  $("tiles").innerHTML = tiles.map(([k, v]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
+  $("runid").textContent = c.run_id ? "run " + c.run_id : "";
+  $("clock").textContent = S.clock === "event" ? "replay clock " + fmtT(c.now) : fmtT(nowTs());
+}
+
+/* ------------------------------------------------------------ cluster */
+function nodeState(n) {
+  if (n.alive === false) return "dead";
+  if (n.alive === "paused") return "paused";
+  if (n.reachable === false) return "unreachable";
+  if (n.alive === true || n.reachable === true) return "alive";
+  return "unknown";
+}
+function renderCluster() {
+  const nodes = Object.values(S.nodes || {}).sort((a, b) => a.node.localeCompare(b.node, undefined, { numeric: true }));
+  const lead = (S.cluster || {}).leader;
+  // a coordinator replica (r0) and its process (coord_r0) are one card: roles from the replica, liveness from the process
+  const procs = {}, byName = Object.fromEntries(nodes.map((n) => [n.node, n]));
+  for (const n of nodes) {
+    const m = n.node.startsWith("coord_") && byName[n.node.slice(6)];
+    if (m) procs[m.node] = n;
+  }
+  const merged = new Set(Object.values(procs).map((n) => n.node));
+  const coords = nodes.filter((n) => n.kind === "coord" && !merged.has(n.node));
+  const clients = nodes.filter((n) => n.kind === "client");
+  const others = nodes.filter((n) => n.kind !== "coord" && n.kind !== "client" && n.node !== "?" && !merged.has(n.node));
+  const now = nowTs();
+  const card = (n) => {
+    const p = procs[n.node], pst = p ? nodeState(p) : "unknown";
+    const st = ["dead", "paused", "unreachable"].includes(pst) ? pst : nodeState(n), isLead = sameNode(lead, n.node);
+    const age = n.last_seen ? fmtDur(now - n.last_seen) + " ago" : "-";
+    const cls = ["node", st, isLead ? "leader" : ""].join(" ");
+    return `<div class="${cls}"${tipAttr(`${n.node}\nkind ${n.kind}  role ${n.role ?? "-"}\nstate ${st}${p ? " (process " + p.node + ")" : ""}\nlast event ${age}\nevents ${n.events}${n.dropped ? "\ndropped records " + n.dropped : ""}`)}>
+      <div class="top">${isLead ? '<span class="crown" title="leader">&#9819;</span>' : ""}<span>${esc(n.node)}</span><span class="st"><i></i>${st}</span></div>
+      <div class="row"><span>role</span><b>${esc(isLead ? "leader" : st === "dead" ? "-" : n.role || "-")}</b></div>
+      <div class="row"><span>term</span><b>${n.term ?? "-"}</b></div>
+      <div class="row"><span>commit idx</span><b>${n.applied_index || "-"}</b></div></div>`;
+  };
+  let h = "";
+  if (coords.length) h += `<div class="groupname">Coordinators (${coords.length})</div><div class="nodes">${coords.map(card).join("")}</div>`;
+  if (others.length) h += `<div class="groupname">Other processes (${others.length})</div><div class="nodes">${others.map(card).join("")}</div>`;
+  if (clients.length) {
+    const cls = (s) => (s === "ACCEPTED" ? "ok" : /REJECT/.test(s || "") ? "bad" : s === "DUPLICATE" ? "dup" : "");
+    h += `<div class="groupname">Clients (${clients.length})</div><div class="chips">${clients.map((n) =>
+      `<span class="chip ${cls(n.status)}"${tipAttr(`${n.node}\nlast status ${n.status ?? "-"}\nround ${n.round_id ?? "-"}`)}>${esc(n.node)}${n.round_id != null ? " r" + n.round_id : ""}</span>`).join("")}</div>`;
+  }
+  $("cluster").innerHTML = h || '<div class="empty">Waiting for events...</div>';
+  $("clusternote").textContent = nodes.length ? `${nodes.length} processes` : "";
+}
+
+/* ------------------------------------------------------------ timeline */
+function renderLegend() {
+  $("legend").innerHTML = PHASES.map(([, label, v]) => `<span><i style="background:var(${v})"></i>${label}</span>`).join("") +
+    '<span><i style="background:var(--fault-fill);border:1px solid var(--fault)"></i>fault</span>';
+}
+function renderTimeline() {
+  const ids = Object.keys(S.rounds || {}).map(Number).sort((a, b) => a - b).slice(-MAX_ROWS);
+  const el = $("timeline");
+  if (!ids.length) { el.innerHTML = '<div class="empty">No rounds yet.</div>'; return; }
+  const rs = ids.map((i) => S.rounds[String(i)]);
+  const now = nowTs(), rowH = 26, top = 24, left = 150, right = 150, W = Math.max(el.clientWidth, 420);
+  const start = (r) => r.opened_ts ?? (r.timeline[0] ? r.timeline[0].ts : null);
+  const live = rs.some((r) => !r.outcome);
+  let t0 = Math.min(...rs.map(start).filter((x) => x != null));
+  let t1 = Math.max(...rs.map((r) => r.closed_ts ?? (r.timeline.length ? r.timeline[r.timeline.length - 1].ts : 0)), live ? now : 0);
+  if (!isFinite(t0)) { el.innerHTML = '<div class="empty">No timing yet.</div>'; return; }
+  if (t1 < t0 + 1) t1 = t0 + 1;
+  const pw = W - left - right, H = top + rs.length * rowH + 22;
+  const X = (t) => left + ((Math.min(Math.max(t, t0), t1) - t0) / (t1 - t0)) * pw;
+  let g = "";
+  const nt = 5;
+  for (let i = 0; i <= nt; i++) {
+    const t = t0 + ((t1 - t0) * i) / nt, x = X(t);
+    g += `<line class="grid" x1="${x}" x2="${x}" y1="${top - 4}" y2="${H - 20}"/><text x="${x}" y="${H - 4}" text-anchor="${i === nt ? "end" : i ? "middle" : "start"}">+${fmtDur(t - t0)}</text>`;
+  }
+  const faults = Object.values(S.faults || {}).filter((f) => (f.end ?? now) >= t0 && f.start <= t1);
+  faults.forEach((f, i) => {
+    const e = f.end ?? Math.max(now, t1), x0 = X(f.start), x1 = Math.max(X(e), x0 + 3);
+    const tip = `${f.kind} -> ${f.target || "-"}\nstart ${fmtT(f.start)}\n${f.end == null || f.active ? "active" : "ended " + fmtT(f.end)}${f.recovery_s != null ? "\nrecovery " + f.recovery_s.toFixed(1) + "s" : ""}`;
+    g += `<rect x="${x0}" y="${top - 4}" width="${x1 - x0}" height="${H - top - 16}" fill="var(--fault-fill)" stroke="var(--fault)" stroke-dasharray="4 3"${tipAttr(tip)}/>` +
+      `<text x="${x0 + 3}" y="${top - 8 - (i % 2) * 0}" fill="var(--fault)" style="fill:var(--fault)">${esc(f.kind)}</text>`;
+  });
+  rs.forEach((r, i) => {
+    const y = top + i * rowH, tl = r.timeline, s0 = start(r);
+    const out = r.outcome === "commit" ? "&#10003;" : r.outcome === "abort" ? "&#10007;" : "&#8230;";
+    const accN = r.accepted ? r.accepted.length : 0;
+    g += `<text class="strong" x="${left - 8}" y="${y + 17}" text-anchor="end">R${r.round_id} ${out}</text>`;
+    const rtip = `Round ${r.round_id}: ${r.outcome || r.phase || "?"}${r.abort_reason ? " (" + r.abort_reason + ")" : ""}\nduration ${r.duration_s != null ? fmtDur(r.duration_s) : "-"}\naccepted ${accN}, inputs ${r.inputs ?? "-"}\nsubmits ${JSON.stringify(r.submits)}\ntest acc ${pct(r.test_acc)}\n` + tl.map((p) => `${p.phase} @ ${fmtT(p.ts)}`).join("\n");
+    if (s0 != null) {
+      const endT = r.closed_ts ?? (live ? now : t1);
+      g += `<rect x="${X(s0)}" y="${y + 6}" width="${Math.max(X(endT) - X(s0), 1)}" height="14" rx="3" fill="var(--soft)"/>`;
+    }
+    tl.forEach((p, k) => {
+      const terminal = p.phase === "committed" || p.phase === "aborted";
+      const col = `var(${PH_VAR[p.phase] || "--idle"})`;
+      if (terminal) {
+        const x = X(p.ts);
+        g += `<rect x="${x - 3}" y="${y + 2}" width="6" height="22" rx="2" fill="${col}"${tipAttr(rtip)}/>`;
+        return;
+      }
+      const nxt = tl[k + 1];
+      const e = nxt ? nxt.ts : (r.outcome ? p.ts : now > p.ts && S.clock === "wall" ? now : (S.cluster.now || p.ts));
+      g += `<rect x="${X(p.ts)}" y="${y + 3}" width="${Math.max(X(e) - X(p.ts), 3)}" height="20" rx="3" fill="${col}"${tipAttr(rtip)}/>`;
+    });
+    g += `<text x="${W - right + 10}" y="${y + 17}">${accN} acc${r.test_acc != null ? " &middot; " + pct(r.test_acc) : ""}</text>`;
+    if (!tl.length) g += `<text x="${left + 4}" y="${y + 17}">no phase data</text>`;
+  });
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Round phase timeline">${g}</svg>`;
+}
+
+/* ------------------------------------------------------------ accuracy */
+function lineChart(el, pts, xfmt, xlabel, intX) {
+  const W = Math.max(el.clientWidth, 260), H = 220, l = 48, r = 14, t = 14, b = 34;
+  if (!pts.length) { el.innerHTML = `<div class="empty">${esc(xlabel)}: no accuracy yet.</div>`; return; }
+  let xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
+  let x0 = Math.min(...xs), x1 = Math.max(...xs); if (x1 === x0) x1 = x0 + 1;
+  let y0 = Math.max(0, Math.min(...ys) - 0.03), y1 = Math.min(1, Math.max(...ys) + 0.03); if (y1 - y0 < 0.1) { y0 = Math.max(0, y1 - 0.1); }
+  const X = (v) => l + ((v - x0) / (x1 - x0)) * (W - l - r), Y = (v) => t + (1 - (v - y0) / (y1 - y0)) * (H - t - b);
+  let g = "";
+  const yd = y1 - y0 < 0.2 ? 1 : 0, nx = intX ? Math.max(1, Math.min(4, Math.round(x1 - x0))) : 4;
+  for (let i = 0; i <= 4; i++) { const v = y0 + ((y1 - y0) * i) / 4, y = Y(v); g += `<line class="grid" x1="${l}" x2="${W - r}" y1="${y}" y2="${y}"/><text x="${l - 6}" y="${y + 4}" text-anchor="end">${(100 * v).toFixed(yd)}%</text>`; }
+  for (let i = 0; i <= nx; i++) { const v = x0 + ((x1 - x0) * i) / nx; g += `<text x="${X(v)}" y="${H - 14}" text-anchor="${i === nx ? "end" : i ? "middle" : "start"}">${xfmt(v)}</text>`; }
+  g += `<text x="${(l + W - r) / 2}" y="${H - 1}" text-anchor="middle">${esc(xlabel)}</text>`;
+  g += `<polyline fill="none" stroke="var(--accent)" stroke-width="3" stroke-linejoin="round" points="${pts.map((p) => X(p.x).toFixed(1) + "," + Y(p.y).toFixed(1)).join(" ")}"/>`;
+  if (pts.length <= 80) g += pts.map((p) => `<circle cx="${X(p.x)}" cy="${Y(p.y)}" r="4" fill="var(--accent)"${tipAttr(p.tip)}/>`).join("");
+  const last = pts[pts.length - 1];
+  g += `<circle cx="${X(last.x)}" cy="${Y(last.y)}" r="6" fill="var(--accent)" stroke="var(--panel)" stroke-width="2"${tipAttr(last.tip)}/>`;
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="Accuracy vs ${esc(xlabel)}">${g}</svg>`;
+}
+function renderAccuracy() {
+  const byRound = new Map();
+  for (const p of S.accuracy || []) byRound.set(p.round_id, p);
+  const pts = [...byRound.values()].sort((a, b) => a.round_id - b.round_id);
+  const tip = (p) => `round ${p.round_id}\naccuracy ${pct(p.test_acc)}${p.test_loss != null ? "\nloss " + Number(p.test_loss).toFixed(4) : ""}\n${fmtT(p.ts)}`;
+  lineChart($("acc_round"), pts.map((p) => ({ x: p.round_id, y: p.test_acc, tip: tip(p) })), (v) => String(Math.round(v)), "round", true);
+  const tz = pts.length ? Math.min(...pts.map((p) => p.ts)) : 0;
+  lineChart($("acc_time"), pts.map((p) => ({ x: p.ts - tz, y: p.test_acc, tip: tip(p) })), (v) => fmtDur(v), "wall time since first result");
+  $("accnote").textContent = pts.length ? `latest ${pct(pts[pts.length - 1].test_acc)} at round ${pts[pts.length - 1].round_id}` : "";
+}
+
+/* ------------------------------------------------------------ submissions */
+const SUB_ROWS = [["accepted", /^ACCEPTED$/, "--ok"], ["late", /LATE/, "--warn"], ["stale term", /STALE/, "--bad"],
+  ["duplicate", /DUPLICATE/, "--idle"], ["conflict", /CONFLICT/, "--bad"], ["other rejected", null, "--muted"]];
+function renderSubs() {
+  const st = (S.cluster || {}).submit_status || {};
+  const tot = SUB_ROWS.map(() => 0);
+  for (const [k, n] of Object.entries(st)) {
+    let i = SUB_ROWS.findIndex(([, re]) => re && re.test(k));
+    if (i < 0) i = SUB_ROWS.length - 1;
+    tot[i] += n;
+  }
+  const mx = Math.max(1, ...tot);
+  let h = '<div class="bars">' + SUB_ROWS.map(([label, , v], i) =>
+    `<span>${label}</span><div class="bar"><i style="width:${(100 * tot[i]) / mx}%;background:var(${v === "--muted" ? "--idle" : v})"></i></div><span class="n">${tot[i]}</span>`).join("") + "</div>";
+  const ids = Object.keys(S.rounds || {}).map(Number).sort((a, b) => a - b);
+  const r = ids.length ? S.rounds[String(ids[ids.length - 1])] : null;
+  if (r) h += `<div class="sub2">Round ${r.round_id}: ${Object.entries(r.submits).map(([k, n]) => `${esc(k.toLowerCase().replace("rejected_", ""))} ${n}`).join(", ") || "no submissions yet"}</div>`;
+  $("subs").innerHTML = h;
+}
+
+/* ------------------------------------------------------------ checks */
+const CHK_ICON = { pass: "&#10003; pass", fail: "&#10007; FAIL", inconclusive: "? inconclusive", "n/a": "&ndash; n/a" };
+function renderChecks() {
+  const cs = Object.values(S.checks || {});
+  if (!cs.length) { $("checks").innerHTML = '<div class="empty">No checker results yet.</div>'; $("checksum").innerHTML = ""; return; }
+  const n = (s) => cs.filter((c) => c.status === s).length;
+  $("checksum").innerHTML = `<span class="ok">${n("pass")} pass</span><span class="bad">${n("fail")} fail</span><span class="warn">${n("inconclusive")} inconclusive</span><span>${n("n/a")} n/a</span>`;
+  $("checks").innerHTML = cs.map((c) => {
+    const ev = (c.evidence || []).map((e) => "  " + (typeof e === "string" ? e : JSON.stringify(e))).join("\n");
+    const tip = `${c.name}: ${c.title}\n${c.status.toUpperCase()} (${c.violations} violations${c.value != null ? ", value " + Number(c.value).toFixed(2) : ""})\n${c.detail}${ev ? "\nevidence:\n" + ev : ""}`;
+    return `<div class="check ${c.status === "n/a" ? "na" : c.status}" tabindex="0"${tipAttr(tip)}><div class="h"><span>${esc(c.name)}</span><span class="badge">${CHK_ICON[c.status] || esc(c.status)}</span></div><div class="t">${esc(c.title)}</div><div class="d">${esc(c.detail)}</div></div>`;
+  }).join("");
+}
+
+/* ------------------------------------------------------------ events */
+function summarize(e) {
+  const skip = new Set(["ts", "node", "stream", "t"]);
+  const parts = [];
+  for (const [k, v] of Object.entries(e)) {
+    if (skip.has(k) || v == null || typeof v === "object") continue;
+    let s = String(v); if (s.length > 18) s = s.slice(0, 16) + "..";
+    parts.push(`${k}=${s}`);
+    if (parts.length >= 8) break;
+  }
+  return parts.join(" ");
+}
+function renderLog() {
+  const sel = $("evfilter"), streams = [...new Set(S.recent.map((e) => e.stream))].sort();
+  if (sel.options.length - 1 !== streams.length) {
+    sel.innerHTML = '<option value="">all streams</option>' + streams.map((s) => `<option${s === evFilter ? " selected" : ""}>${esc(s)}</option>`).join("");
+  }
+  const rows = [];
+  for (let i = S.recent.length - 1; i >= 0 && rows.length < SHOW_EVENTS; i--) {
+    const e = S.recent[i];
+    if (evFilter && e.stream !== evFilter) continue;
+    rows.push(`<div${tipAttr(JSON.stringify(e, null, 1))}><span class="ts">${fmtT(e.ts)}</span> <span class="st">${esc(e.stream)}</span> <span class="nd">${esc(e.node)}</span> ${esc(summarize(e))}</div>`);
+  }
+  $("log").innerHTML = rows.join("") || '<div class="empty">No events yet.</div>';
+}
+
+/* ------------------------------------------------------------ tooltip, theme, loop */
+const tip = $("tip");
+function showTip(ev) {
+  const t = ev.target.closest && ev.target.closest("[data-tip]");
+  if (!t) { tip.style.display = "none"; return; }
+  tip.textContent = t.getAttribute("data-tip");
+  tip.style.display = "block";
+  const x = ev.clientX ?? t.getBoundingClientRect().left, y = ev.clientY ?? t.getBoundingClientRect().bottom;
+  tip.style.left = Math.min(x + 14, innerWidth - tip.offsetWidth - 8) + "px";
+  tip.style.top = Math.min(y + 16, innerHeight - tip.offsetHeight - 8) + "px";
+}
+document.addEventListener("mousemove", showTip);
+document.addEventListener("focusin", showTip);
+document.addEventListener("mouseleave", () => { tip.style.display = "none"; });
+$("evfilter").addEventListener("change", (e) => { evFilter = e.target.value; dirty = true; });
+
+const THEMES = ["auto", "light", "dark"];
+let theme = "auto";
+try { theme = localStorage.getItem("dfl-theme") || "auto"; } catch (e) { /* storage unavailable */ }
+const qt = new URLSearchParams(location.search).get("theme");   // ?theme=light|dark|auto overrides the saved choice
+if (THEMES.includes(qt)) theme = qt;
+function applyTheme() {
+  if (theme === "auto") document.documentElement.removeAttribute("data-theme"); else document.documentElement.setAttribute("data-theme", theme);
+  $("theme").textContent = "Theme: " + theme;
+  dirty = true;
+}
+$("theme").addEventListener("click", () => {
+  theme = THEMES[(THEMES.indexOf(theme) + 1) % THEMES.length];
+  try { localStorage.setItem("dfl-theme", theme); } catch (e) { /* ignore */ }
+  applyTheme();
+});
+
+function render() {
+  renderTiles(); renderCluster(); renderTimeline(); renderAccuracy(); renderSubs(); renderChecks(); renderLog();
+}
+function frame() {
+  if (dirty) { dirty = false; try { render(); } catch (e) { console.error(e); } }
+  requestAnimationFrame(() => setTimeout(frame, 120));
+}
+setInterval(() => { if (S.clock === "wall" && !(S.cluster || {}).finished) dirty = true; }, 1000);
+addEventListener("resize", () => { dirty = true; });
+window.matchMedia("(prefers-color-scheme: dark)").addEventListener("change", () => { dirty = true; });
+renderLegend();
+applyTheme();
+connect();
+frame();
+</script>
+</body>
+</html>

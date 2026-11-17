@@ -1,0 +1,16 @@
+# Clients crash and come back; one is frozen now and then (SIGSTOP / NtSuspendProcess) so it
+# misses the deadline and its late upload is rejected.
+name: client_churn
+seed: 4
+timeline:
+  - every: 20
+    start: 10
+    jitter: 5
+    action: kill
+    target: random_client
+    restart_after: 5
+  - every: 45
+    start: 25
+    action: pause
+    target: random_client
+    for: 8

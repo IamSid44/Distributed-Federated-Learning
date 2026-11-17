@@ -18,6 +18,8 @@ INT64_SAFE = 2**62
 
 def encode(x: torch.Tensor, scale_bits: int) -> torch.Tensor:
     q = torch.round(x.detach().to("cpu", torch.float64) * float(2**scale_bits))
+    if q.numel() and not bool(torch.isfinite(q).all()):
+        raise OverflowError("non-finite value (NaN or inf) cannot be encoded in fixed point")
     if q.numel() and float(q.abs().max()) >= INT64_SAFE:
         raise OverflowError(f"value too large for fixed point with {scale_bits} fractional bits")
     return q.to(torch.int64)

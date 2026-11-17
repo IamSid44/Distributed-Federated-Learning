@@ -87,6 +87,9 @@ message SecAggParams {
   repeated string group_members = 3;  // sorted client ids of this client's group
   uint32 scale_bits = 4;       // fixed-point scale s
   uint32 modulus_bits = 5;     // masks live in Z_{2^modulus_bits}
+  // SecAgg+ (Bell et al. 2020): this client's neighbours in the group's masking graph,
+  // excluding itself. Empty: every group member (classic Bonawitz).
+  repeated string neighbours = 6;
 }
 
 message RoundStart {
@@ -230,12 +233,16 @@ message OpenRound {
   string config_hash = 5;
   bool secagg = 6;
   repeated Group groups = 7;
+  int64 opened_unix_ms = 8;    // leader wall clock when it proposed the round (timing only)
 }
 
 message Group {
   uint32 group_id = 1;
   repeated string members = 2;
   uint32 threshold = 3;
+  // SecAgg+ masking-graph degree k; 0: complete graph (classic Bonawitz). The graph itself is
+  // recomputed from (seed, round_id, group_id, members, degree) by the leader and every client.
+  uint32 degree = 4;
 }
 
 // Per group, after key sharing and before any client masks: key_holders is U2, the
@@ -260,6 +267,7 @@ message UpdateAccepted {
   string update_hash = 3;
   uint64 n_samples = 4;
   double weight = 5;
+  int64 arrival_ms = 6;        // leader wall clock at acceptance; lets a new leader rebuild deadline history
 }
 
 message SurvivorsCommitted {   // U2 and U1 \ U2 per group; unmasking may start only after this commits
@@ -286,6 +294,14 @@ message Aborted {
   string reason = 2;
 }
 
+// A deterministic failpoint that is about to fire. The leader proposes it and waits for it to
+// commit before exiting, so every replica knows the failpoint has fired exactly once.
+message ChaosMark {
+  uint64 round_id = 1;
+  string point = 2;            // before_open | after_open | collecting | after_aggregated | ...
+  string node = 3;             // id of the replica that fires it
+}
+
 message RoundCommand {
   oneof cmd {
     OpenRound open = 1;
@@ -296,6 +312,7 @@ message RoundCommand {
     Aggregated aggregated = 6;
     Committed committed = 7;
     Aborted aborted = 8;
+    ChaosMark chaos = 9;
   }
 }
 

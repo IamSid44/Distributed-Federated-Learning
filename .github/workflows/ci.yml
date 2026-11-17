@@ -16,7 +16,7 @@ jobs:
       - name: Install (CPU torch)
         run: |
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install -e ".[dev]"
+          pip install -e ".[dev,dash]"
       - name: Generate protobuf stubs
         run: python scripts/gen_proto.py
       - name: Lint

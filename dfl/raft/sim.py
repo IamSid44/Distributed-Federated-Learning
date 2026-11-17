@@ -9,6 +9,7 @@ keep proposing unique commands to whoever is leader. Checked continuously:
 
   S1 election safety       at most one leader per term
   S2 log matching          same (index, term) on two nodes => identical prefixes
+                           (checked after every step, on the suffix each step changed)
   S3 leader completeness   a new leader's log holds every entry committed before it
   S4 state machine safety  no two nodes apply different commands at one index
   S5 applied = committed   every applied entry is in the applier's own log, in order
@@ -31,6 +32,18 @@ from dfl.raft.core import Entry, RaftConfig, RaftCore, Role, Storage
 
 class Violation(Exception):
     pass
+
+
+class TrackingStorage(Storage):
+    """Storage that remembers the lowest log index changed since the last S2 check."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dirty: int | None = None
+
+    def truncate_and_append(self, from_index: int, entries: list[Entry]) -> None:
+        super().truncate_and_append(from_index, entries)
+        self.dirty = from_index if self.dirty is None else min(self.dirty, from_index)
 
 
 @dataclass
@@ -68,7 +81,7 @@ class Cluster:
             sc = self._profile(sc, self.rng)
         self.seed, self.sc, self.verbose = seed, sc, verbose
         self.ids = [f"n{i}" for i in range(sc.nodes)]
-        self.storage = {i: Storage() for i in self.ids}
+        self.storage = {i: TrackingStorage() for i in self.ids}
         self.nodes: dict[str, RaftCore | None] = {}
         self.applied_upto: dict[str, int] = {}
         for i in self.ids:
@@ -245,6 +258,29 @@ class Cluster:
                     self._push(self.now + d, "deliver", nid, dst, msg)
             for idx, entry in n.take_committed():
                 self._on_apply(nid, idx, entry)
+        self._check_matching_incremental()
+
+    def _check_matching_incremental(self) -> None:
+        """S2 after every step. Log matching is equivalent to a local rule at each index k:
+        equal terms at k imply equal entries at k and equal terms at k - 1. A step that changed
+        node a's log from index i on can only break the rule at indices >= i, between a and
+        any other node (crashed nodes included: their logs persist)."""
+        for a, sa in self.storage.items():
+            if sa.dirty is None:
+                continue
+            lo, sa.dirty = max(sa.dirty, 1), None
+            la = sa.log
+            for b, sb in self.storage.items():
+                if b == a:
+                    continue
+                lb = sb.log
+                for k in range(lo, min(len(la), len(lb)) + 1):
+                    ea, eb = la[k - 1], lb[k - 1]
+                    if ea.term != eb.term:
+                        continue
+                    if ea != eb or (k > 1 and la[k - 2].term != lb[k - 2].term):
+                        raise Violation(f"S2: {a} and {b} agree on term at {k} but differ at or before it "
+                                        f"(t={self.now})")
 
     def _on_leader(self, nid: str, n: RaftCore) -> None:
         prev = self.leaders.get(n.term)

@@ -1,0 +1,53 @@
+# E9 (CIFAR-10): what does privacy cost in accuracy? Client-level DP-FedAvg, central vs distributed noise,
+# 20 / 100 / 500 clients per round out of N = 1000 (50 samples each), sigma swept 0.3 to 2.0, 150 rounds.
+# epsilon at delta = 1e-5 from the Opacus RDP accountant; loss-threshold MIA on every final model.
+#   python -m dfl.grid experiments/e9/cifar_grid.yaml ; python analysis/e9.py --tag cifar
+#
+# Calibration: lr 0.1 and clip C = 1.0 are starting values, NOT yet tuned. Before the full grid run one
+# pilot (cohort 100, dp.mode clip, 20 rounds, print update_norm_median) and set dp.clip to the median
+# update norm of the first rounds, as was done for MNIST (C = 0.4); then freeze it for all runs.
+# K = 0.7 x cohort: distributed noise is sized for K.
+# Expected runtime: 108 runs. A round costs cohort x 2 local steps, so c20 ~ 0.3 s, c100 ~ 1 s, c500 ~ 4 s
+# sequential on one RTX PRO 6000: ~1 min / 3 min / 10 min per run, about 9 h in total sequentially; this is
+# the grid that profits most from emulation.batched (a few hours or less). Target hardware: GPU cluster.
+base: ../cifar_base.yaml
+name: cifar_e9
+seeds: [0, 1, 2]
+fixed:
+  clients.n: 1000
+  rounds: 150
+  eval.every: 10
+  train.local_epochs: 1
+  train.batch_size: 32
+  train.lr: 0.1
+  aggregation.weighting: uniform
+  dp.clip: 1.0
+  dp.delta: 1.0e-5
+  dp.mia: true
+axes:
+  cohort:
+    c20: {round.cohort_size: 20, round.min_participants: 14}
+    c100: {round.cohort_size: 100, round.min_participants: 70}
+    c500: {round.cohort_size: 500, round.min_participants: 350}
+  mode:
+    central: {dp.mode: central}
+    distributed: {dp.mode: distributed}
+  sigma:
+    s0.3: {dp.sigma: 0.3}
+    s0.5: {dp.sigma: 0.5}
+    s0.8: {dp.sigma: 0.8}
+    s1.2: {dp.sigma: 1.2}
+    s2.0: {dp.sigma: 2.0}
+extra_axes:
+  mode:
+    nodp: {dp.mode: "off"}
+    cliponly: {dp.mode: clip}
+  sigma:
+    s0: {dp.sigma: 0.0}
+extra:  # references: no DP at all, and clipping without noise
+  - {cohort: c20, mode: nodp, sigma: s0}
+  - {cohort: c100, mode: nodp, sigma: s0}
+  - {cohort: c500, mode: nodp, sigma: s0}
+  - {cohort: c20, mode: cliponly, sigma: s0}
+  - {cohort: c100, mode: cliponly, sigma: s0}
+  - {cohort: c500, mode: cliponly, sigma: s0}

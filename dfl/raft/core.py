@@ -117,6 +117,7 @@ class RaftCore:
         self.leader_id: str | None = None
         self.commit_index = 0
         self.last_applied = 0
+        self.noop_index = 0  # index of this node's no-op for its current leadership (0: not leader)
         self.votes: set[str] = set()
         self.next_index: dict[str, int] = {}
         self.match_index: dict[str, int] = {}
@@ -175,7 +176,14 @@ class RaftCore:
             self._start_election(now)
 
     # ------------------------------------------------------------------ elections
+    def ready(self) -> bool:
+        """Leader whose no-op committed and was handed out by take_committed: every entry of
+        earlier terms is committed and has been applied (B3)."""
+        return (self.role == Role.LEADER and self.noop_index > 0
+                and self.commit_index >= self.noop_index and self.last_applied == self.commit_index)
+
     def _become_follower(self, term: int, now: int) -> None:
+        self.noop_index = 0
         if term > self.term:
             self.storage.set_term_vote(term, None)
         if self.role != Role.FOLLOWER:
@@ -184,6 +192,7 @@ class RaftCore:
         self.votes = set()
 
     def _start_election(self, now: int) -> None:
+        self.noop_index = 0
         self.role = Role.CANDIDATE
         self.leader_id = None
         self.storage.set_term_vote(self.term + 1, self.node_id)
@@ -202,6 +211,7 @@ class RaftCore:
         self.match_index = {p: 0 for p in self.peers}
         # A no-op in the new term lets entries from earlier terms commit (section 5.4.2).
         self.storage.truncate_and_append(self.last_index + 1, [Entry(self.term, b"")])
+        self.noop_index = self.last_index
         self._advance_commit()
         self._broadcast_append(now)
 

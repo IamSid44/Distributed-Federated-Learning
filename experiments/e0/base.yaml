@@ -7,3 +7,6 @@ rounds: 20
 split: {kind: iid}
 round:
   deadline: {policy: fixed, fixed_s: 120.0}
+# Both modes train on the CPU: deployment clients default to cpu (deploy.client_device), and a model trained
+# on cuda is not bit-identical to one trained on cpu, so the emulation run must use the same device.
+device: cpu

@@ -1,0 +1,50 @@
+# E13 part 2: the same compressors on the gossip exchange (CHOCO-gossip, sync D-PSGD only).
+# CIFAR-10, Dirichlet(0.5), N = 16 nodes on a 4x4 torus, 300 steps of 5 local SGD steps, 3 seeds.
+# Each node keeps a public copy x_hat_i and sends only C(x_i - x_hat_i); the receiver adds it to its copy
+# of x_hat_i; consensus step x_i += gamma * sum_j W_ij (x_hat_j - x_hat_i). CHOCO already carries the
+# compression error (x - x_hat), so compress.error_feedback is off here, and rand-k / QSGD use their
+# contraction form (compress.rescale false). gamma is the CHOCO consensus step, smaller for harsher
+# compression; the values below are heuristics (gamma ~ sqrt of the compression quality) and the
+# `extra` runs sweep gamma for top-k 1%. Re-tune if a run diverges.
+# Hardware: GPU cluster; 9 compressors + 3 gamma extras, x 3 seeds = 36 runs of N = 16, a few minutes
+# each with emulation.batched.
+#   python -m dfl.gossip.run --config experiments/e13/compress_gossip.yaml [--dry-run]
+#   python analysis/e13_compress.py
+base: ../cifar_base.yaml
+name: e13_cgossip
+seeds: [0, 1, 2]
+fixed:
+  clients.n: 16
+  split.kind: dirichlet
+  split.alpha: 0.5
+  round.cohort_size: null
+  round.min_participants: 1
+  train.lr: 0.05
+  eval.every: 10
+  gossip.mode: sync
+  gossip.topology: torus
+  gossip.steps: 300
+  gossip.local_steps: 5
+  gossip.eval_nodes: 8
+  compress.error_feedback: false
+  compress.rescale: false
+axes:
+  comp:
+    none: {compress.kind: none}
+    topk10: {compress.kind: topk, compress.k_frac: 0.1, gossip.compress_gamma: 0.3}
+    topk1: {compress.kind: topk, compress.k_frac: 0.01, gossip.compress_gamma: 0.05}
+    topk01: {compress.kind: topk, compress.k_frac: 0.001, gossip.compress_gamma: 0.01}
+    randk1: {compress.kind: randk, compress.k_frac: 0.01, gossip.compress_gamma: 0.05}
+    qsgd2: {compress.kind: qsgd, compress.bits: 2, gossip.compress_gamma: 0.2}
+    qsgd4: {compress.kind: qsgd, compress.bits: 4, gossip.compress_gamma: 0.5}
+    qsgd8: {compress.kind: qsgd, compress.bits: 8, gossip.compress_gamma: 1.0}
+    sign: {compress.kind: sign, gossip.compress_gamma: 0.3}
+extra:
+  - {comp: topk1-g02}
+  - {comp: topk1-g01}
+  - {comp: topk1-g002}
+extra_axes:
+  comp:
+    topk1-g02: {compress.kind: topk, compress.k_frac: 0.01, gossip.compress_gamma: 0.2}
+    topk1-g01: {compress.kind: topk, compress.k_frac: 0.01, gossip.compress_gamma: 0.1}
+    topk1-g002: {compress.kind: topk, compress.k_frac: 0.01, gossip.compress_gamma: 0.02}

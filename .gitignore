@@ -15,3 +15,9 @@ datasets/
 dfl/proto/*_pb2.py
 dfl/proto/*_pb2.pyi
 dfl/proto/*_pb2_grpc.py
+
+# local study notes and report scaffolding (kept out of the repo)
+docs/
+report/main.tex
+report/sections/
+report/refs.bib

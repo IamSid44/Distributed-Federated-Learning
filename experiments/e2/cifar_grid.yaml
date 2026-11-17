@@ -1,0 +1,24 @@
+# E2 (CIFAR-10): does sample weighting help, and does FedProx help, under skew?
+# N = 100, cohort 20, K = 14, E = 2, 200 rounds, 3 seeds.
+# quantity: IID labels, very unequal client sizes (Dirichlet 0.5 over sizes) -> where weighting matters.
+# dir0.1:   strong label skew -> client drift, what FedProx targets.
+# variant = weighting x FedProx mu: weighted/unweighted (mu 0), prox<mu> (weighted), uprox<mu> (uniform).
+#   python -m dfl.grid experiments/e2/cifar_grid.yaml ; python analysis/e2.py --tag cifar
+# Expected runtime: 36 runs x about 7 min sequential (FedProx adds ~30%) on one RTX PRO 6000, i.e.
+# about 4.5 h; 3-5x less with emulation.batched. Target hardware: GPU cluster.
+base: ../cifar_base.yaml
+name: cifar_e2
+seeds: [0, 1, 2]
+fixed:
+  rounds: 200
+axes:
+  split:
+    quantity: {split.kind: quantity, split.beta: 0.5}
+    dir0.1: {split.kind: dirichlet, split.alpha: 0.1}
+  variant:
+    weighted: {aggregation.weighting: samples, train.prox_mu: 0.0}
+    unweighted: {aggregation.weighting: uniform, train.prox_mu: 0.0}
+    prox0.01: {aggregation.weighting: samples, train.prox_mu: 0.01}
+    prox0.1: {aggregation.weighting: samples, train.prox_mu: 0.1}
+    uprox0.01: {aggregation.weighting: uniform, train.prox_mu: 0.01}
+    uprox0.1: {aggregation.weighting: uniform, train.prox_mu: 0.1}

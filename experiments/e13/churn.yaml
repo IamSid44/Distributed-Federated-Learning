@@ -1,0 +1,57 @@
+# E13 churn: gossip learning and SWIM membership while nodes leave and rejoin.
+#
+# (a) D-PSGD under churn (emulation; this file is a dfl.grid-style grid). N = 64, CIFAR-10,
+#     Dirichlet(0.5). Each step every alive node leaves with probability leave_rate and every departed
+#     node rejoins with probability join_rate (it pulls a neighbour's model first). detect_steps is how
+#     long membership takes to notice a departure (SWIM detection, about suspect_s + 1-2 periods);
+#     until then exchanges with the departed node time out. rewire rebuilds the topology over survivors.
+#       python -m dfl.gossip.run --config experiments/e13/churn.yaml
+#     Hardware: GPU cluster (or a GPU laptop); 3 topologies x 3 churn levels x 2 detection delays x
+#     3 seeds = 54 runs, a few minutes each.
+#
+# (b) SWIM detection time, false positives and dissemination vs. message loss and churn: the
+#     `swim_sim` block below drives the discrete-event simulator (pure Python, no GPU).
+#       python -m dfl.gossip.swim_sim --config experiments/e13/churn.yaml --workers 8
+#     Hardware: CPU SLURM cluster (one node, --workers = cores); about 5 nodes x 6 losses x 3 churn x
+#     2 suspicion timeouts x 5 seeds = 900 simulations of 300 s simulated time; N = 256 dominates.
+#     python analysis/e13.py plots both.
+base: ../cifar_base.yaml
+name: e13_churn
+seeds: [0, 1, 2]
+fixed:
+  clients.n: 64
+  split.kind: dirichlet
+  split.alpha: 0.5
+  round.cohort_size: null
+  round.min_participants: 1
+  eval.every: 10
+  gossip.steps: 300
+  gossip.local_steps: 5
+  gossip.rewire: true
+axes:
+  topo:
+    ring: {gossip.topology: ring}
+    regular4: {gossip.topology: regular, gossip.degree: 4}
+    exponential: {gossip.topology: exponential}
+  churn:
+    none: {gossip.churn.leave_rate: 0.0, gossip.churn.join_rate: 0.0}
+    low: {gossip.churn.leave_rate: 0.01, gossip.churn.join_rate: 0.1}
+    high: {gossip.churn.leave_rate: 0.05, gossip.churn.join_rate: 0.2}
+  detect:
+    d0: {gossip.detect_steps: 0}
+    d3: {gossip.detect_steps: 3}
+
+gossip:
+  swim: {period_s: 1.0, ping_timeout_s: 0.3, indirect_k: 3, suspect_s: 3.0}
+
+swim_sim:
+  name: e13_swim
+  nodes: [16, 32, 64, 128, 256]
+  loss: [0.0, 0.01, 0.05, 0.1, 0.2, 0.3]
+  churn_per_min: [0.0, 2.0, 10.0]   # cluster-wide crashes per minute; crashed members restart after down_s
+  suspect_s: [3.0, 6.0]
+  seeds: 5
+  duration_s: 300
+  crash_at_s: [20, 120, 220]         # scheduled crashes (no restart) on top of churn
+  delay_ms: [1, 20]
+  down_s: [5, 20]

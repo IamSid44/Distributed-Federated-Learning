@@ -1,0 +1,17 @@
+# Slow, jittery, lossy network. Baseline on every link; a slow uplink into the leader; periodic
+# bad clients (loss stalls 200 ms * 2^k per lost chunk).
+name: slow_links
+seed: 3
+baseline: {delay_ms: 5, jitter_ms: 2}
+timeline:
+  - at: 0
+    action: netem
+    dst: leader
+    params: {delay_ms: 80, jitter_ms: 20, rate_kbit: 50000}
+    for: 120
+  - every: 30
+    jitter: 5
+    action: netem
+    src: random_client
+    params: {delay_ms: 250, jitter_ms: 50, loss: 0.02, rate_kbit: 8000}
+    for: 15

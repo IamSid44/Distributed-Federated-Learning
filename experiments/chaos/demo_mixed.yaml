@@ -1,0 +1,32 @@
+# Live demo, act 5: everything at once on three loopback hosts (--hosts 3), keyed to rounds so it
+# stays meaningful whatever the round duration is. Every fault
+# is time-limited ("for") or restarts by itself; the final heal clears whatever is left.
+name: demo_mixed
+seed: 51
+baseline: {delay_ms: 5, jitter_ms: 2}                  # every link is a little slow all the time
+timeline:
+  - at_round: 1                                        # slow, lossy client uplinks
+    action: netem
+    src: clients
+    params: {delay_ms: 120, jitter_ms: 40, rate_kbit: 20000, loss: 0.005}
+    for: 25
+  - at_round: 2                                        # leader's node cut off: election, takeover
+    action: partition
+    target: leader
+    mode: blackhole
+    for: 8
+  - at_round: 3                                        # client churn: one client crashes, comes back
+    action: kill
+    target: random_client
+    restart_after: 5
+  - at_round: 4                                        # a follower freezes (no votes, no acks)
+    action: pause
+    target: follower
+    for: 6
+  - at_round: 6                                        # one more partition, RST instead of silence
+    action: partition
+    target: leader
+    mode: reject
+    for: 5
+  - at_round: 7
+    action: heal

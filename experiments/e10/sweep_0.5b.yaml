@@ -1,0 +1,27 @@
+# E10 sweep on Qwen2.5-0.5B: aggregation rule x heterogeneity, plus the centralized LoRA reference.
+#   python -m dfl.fedlora.run --grid experiments/e10/sweep_0.5b.yaml --list
+#   sbatch --array=0-9 scripts/slurm/e10_gpu.sbatch experiments/e10/sweep_0.5b.yaml
+base: base.yaml
+name: e10s
+seeds: [0]
+fixed:
+  fedlora.model: Qwen/Qwen2.5-0.5B
+  rounds: 30
+axes:
+  split:
+    dir0.5: {split.kind: dirichlet, split.alpha: 0.5}
+    onecat: {split.kind: one_category}
+  method:
+    naive: {fedlora.method: naive}
+    ffa: {fedlora.method: ffa}
+    flora: {fedlora.method: flora}
+    full: {fedlora.method: full, fedlora.lr: 1.0e-5}
+extra:
+  - {split: iid, method: central}      # the split does not matter for the centralized reference
+  - {split: onecat, method: flora_het} # FLoRA with client ranks {4, 8, 16}
+extra_axes:
+  split:
+    iid: {split.kind: iid}
+  method:
+    central: {fedlora.centralized: true}
+    flora_het: {fedlora.method: flora, fedlora.flora_ranks: [4, 8, 16]}

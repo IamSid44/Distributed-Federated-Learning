@@ -1,0 +1,16 @@
+# Live-demo base (acts 1, 2 and 5): plain FedAvg, the small CNN, a capped number of local steps so a
+# round takes seconds on a laptop CPU. scripts/demo/demo.py overrides rounds, clients.n and K.
+base: ../spec_base.yaml
+name: demo
+rounds: 6
+clients: {n: 5}
+split: {kind: iid}
+train:
+  model: small_cnn
+  local_epochs: 1
+  max_local_steps: 40
+round:
+  min_participants: 3
+  deadline: {policy: fixed, fixed_s: 20.0}
+# CPU in both modes: E0-style bit equality needs the same device in emulation and deployment.
+device: cpu

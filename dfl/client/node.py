@@ -7,6 +7,15 @@ names it: fetch the model by hash (verified), train, upload the delta to the
 blob store, SubmitUpdate with the fence token. Resubmission after a timeout is
 safe: the leader answers DUPLICATE.
 
+Fencing (B2): the client remembers the newest fence it has seen for every round (`fences`), even
+while it is busy training that round, and always submits under it. A new leader re-announces an
+open round with a RoundStart in its own term; an update rejected as REJECTED_STALE_TERM is resent
+at once if a newer fence is already known, otherwise it waits in `unacked` for that RoundStart.
+Every resubmission of a round carries the same update blob, so the leader can only answer
+ACCEPTED or DUPLICATE, never count it twice or see two different updates. RoundAborted drops all
+state of that round (B7): training stops at the next step, nothing is (re)submitted, and its
+SecAgg secrets are forgotten.
+
 Device-level faults for local runs without Docker, read from the same `sim`
 config block the emulator uses:
   sim.slowdown[index]  slow device: training wall time is stretched by this factor
@@ -19,6 +28,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import inspect
 import json
 import logging
 import os
@@ -38,6 +48,8 @@ from dfl.config import config_hash, load_config
 from dfl.data.shards import load_shard
 from dfl.data.split import client_id
 from dfl.interfaces import RoundContext, Shard
+from dfl.net.routes import resolve
+from dfl.obs import emit
 from dfl.plugins.trainers.sgd import SGDTrainer
 from dfl.proto import fl_pb2 as pb
 from dfl.proto import fl_pb2_grpc as rpc
@@ -45,6 +57,26 @@ from dfl.secagg.protocol import RevealRefused, RevealStore, SecAggAbort, SecAggC
 
 log = logging.getLogger("dfl.client")
 RETRYABLE = {grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED}
+# SecAgg+ neighbour lists are passed only if this SecAggClient knows about them (WP5 adds the kwarg).
+try:
+    _SA_NEIGHBOURS = "neighbours" in inspect.signature(SecAggClient).parameters
+except (TypeError, ValueError):
+    _SA_NEIGHBOURS = False
+MAX_REFENCE = 8  # immediate resubmissions under ever newer fences within one _submit call
+
+
+def _fsync_dir(path: Path) -> None:
+    """Make a rename in `path` durable. Not possible on Windows (directories cannot be opened)."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 class ClientNode:
@@ -74,24 +106,33 @@ class ClientNode:
         self.sa_drop_round = {int(k): int(v) for k, v in drops.items()}.get(index)
         self.dropout_prob = float(sim.get("dropout_prob", 0.0))
 
-        self.blobs = BlobPool(self.dcfg["blobs"])
+        self.blobs = BlobPool([resolve(a) for a in self.dcfg["blobs"]])
         self.state_path = state_dir / f"{self.cid}.json"
         self.events_path = state_dir / f"{self.cid}.jsonl"
         state_dir.mkdir(parents=True, exist_ok=True)
         st = json.loads(self.state_path.read_text()) if self.state_path.exists() else {}
         self.highest_term = int(st.get("highest_term", 0))
+        self.abandon_stale = bool(self.dcfg.get("abandon_stale", False))
+        self._init_round_state()
+        self.reveals = RevealStore(state_dir / f"{self.cid}.reveals.json")
+
+    def _init_round_state(self) -> None:
         self.busy: set[int] = set()
         # One round at a time: the trainer owns a single model object.
         self.round_lock = asyncio.Lock()
         self.newest_round = -1          # highest round id announced by the leader
+        # round_id -> newest fence seen for it (RoundStart, KeyRoster, ShareBundle). Updated even
+        # while that round is being trained, so the submission goes out under the newest term.
+        self.fences: dict[int, pb.Fence] = {}
         # round_id -> submission with no definite answer yet (lost reply, NOT_LEADER, failover)
         self.unacked: dict[int, pb.SubmitUpdateRequest] = {}
-        self.abandon_stale = bool(self.dcfg.get("abandon_stale", False))
+        self.inflight: set[int] = set()        # rounds with a SubmitUpdate call outstanding
+        self.submitted: dict[int, str] = {}    # round_id -> the one update hash ever sent for it
+        self.aborted: set[int] = set()         # rounds the leader aborted: drop all their work
         # Secure aggregation: per-round protocol state, and the persistent reveal record (C7).
         self.sa: dict[int, SecAggClient] = {}
         self.sa_meta: dict[int, tuple[int, int]] = {}
         self.sa_trained: dict[int, asyncio.Future] = {}
-        self.reveals = RevealStore(state_dir / f"{self.cid}.reveals.json")
 
     # ------------------------------------------------------------------ persistence
     def _see_term(self, term: int) -> bool:
@@ -101,14 +142,35 @@ class ClientNode:
         if term > self.highest_term:
             self.highest_term = term
             tmp = self.state_path.with_suffix(".tmp")
-            tmp.write_text(json.dumps({"highest_term": term}))
+            with tmp.open("w") as f:  # durable before it is acted on (B7): fsync file, rename, dir
+                f.write(json.dumps({"highest_term": term}))
+                f.flush()
+                os.fsync(f.fileno())
             os.replace(tmp, self.state_path)
+            _fsync_dir(self.state_path.parent)
         return True
 
     def _event(self, **row) -> None:
         row.update(t=time.time(), client_id=self.cid)
         with self.events_path.open("a") as f:
             f.write(json.dumps(row) + "\n")
+        emit.emit("client", **row)
+
+    # ------------------------------------------------------------------ fences
+    def _note_fence(self, fence: pb.Fence) -> None:
+        cur = self.fences.get(fence.round_id)
+        if cur is None or fence.term > cur.term:
+            f = pb.Fence()
+            f.CopyFrom(fence)
+            self.fences[fence.round_id] = f
+
+    def _newest_fence(self, fence: pb.Fence) -> pb.Fence:
+        """`fence`, or a newer one known for the same round."""
+        cur = self.fences.get(fence.round_id)
+        return cur if cur is not None and cur.term > fence.term else fence
+
+    def _has_newer_fence(self, req: pb.SubmitUpdateRequest) -> bool:
+        return self._newest_fence(req.fence).term > req.fence.term
 
     # ------------------------------------------------------------------ rpc helpers
     async def _call(self, method: str, req, timeout=None):
@@ -130,15 +192,20 @@ class ClientNode:
     # ------------------------------------------------------------------ main loop
     def _coordinator_addrs(self) -> list[str]:
         replicas = self.dcfg.get("replicas") or []
-        return [r["client"] for r in replicas] or [self.dcfg["coordinator"]]
+        return [resolve(r["client"]) for r in replicas] or [resolve(self.dcfg["coordinator"])]
 
     async def _find_leader(self, deadline: float) -> tuple[grpc.aio.Channel, pb.JoinReply]:
-        """Try every coordinator, following NOT_LEADER hints, until one accepts the join."""
+        """Try every coordinator, following NOT_LEADER hints, until one accepts the join.
+
+        F4: Join carries no term and Subscribe/Heartbeat only the highest *term* seen, not a full
+        fence (term, round_id). That is enough here: a stale leader is refused by term alone, and
+        per-round fences only arrive with round events, which `_dispatch` checks; round-level
+        staleness is caught by the leader's fence check on SubmitUpdate."""
         addrs = self._coordinator_addrs()
         i = 0
         hint = ""
         while True:
-            addr = hint or addrs[i % len(addrs)]
+            addr = resolve(hint) if hint else addrs[i % len(addrs)]
             hint = ""
             i += 1
             ch = grpc.aio.insecure_channel(addr)
@@ -166,8 +233,7 @@ class ClientNode:
             self.stub = rpc.CoordinatorStub(ch)
             log.info("%s joined (n=%d, term=%d)", self.cid, len(self.shard), reply.term)
             self._event(kind="joined", term=reply.term)
-            for req in list(self.unacked.values()):  # submissions whose fate we never learned
-                asyncio.create_task(self._submit(req, resubmit=True))
+            self._resubmit_refenced()
             hb = asyncio.create_task(self._heartbeats())
             finished = False
             try:
@@ -187,6 +253,15 @@ class ClientNode:
                 return
             await asyncio.sleep(0.2)
 
+    def _resubmit_refenced(self) -> None:
+        """After a reconnect: resend submissions whose fate we never learned, but only those for
+        which a newer fence is already known. The rest wait for the new leader's RoundStart
+        (sent on Subscribe while the round is open); resending them under the old fence would
+        only earn REJECTED_STALE_TERM."""
+        for r, req in list(self.unacked.items()):
+            if r not in self.inflight and self._has_newer_fence(req):
+                asyncio.create_task(self._submit(req, resubmit=True))
+
     async def _heartbeats(self) -> None:
         period = float(self.dcfg["heartbeat_s"])
         while True:
@@ -204,21 +279,24 @@ class ClientNode:
         if not self._see_term(msg.fence.term):
             self._event(kind=kind, round_id=msg.fence.round_id, status="ignored_stale_term")
             return False
+        if kind in ("round_start", "key_roster", "share_bundle"):
+            self._note_fence(msg.fence)
         if kind == "round_start":
             self.newest_round = max(self.newest_round, msg.fence.round_id)
             r = msg.fence.round_id
-            if self.cid in msg.cohort and r not in self.busy:
+            if r in self.aborted:
+                pass
+            elif self.cid in msg.cohort and r not in self.busy:
                 self.busy.add(r)
                 asyncio.create_task(self._do_round(msg))
-            elif r in self.unacked:
-                # A new leader re-announced a round we already trained for: resubmit the same
-                # update under the new fence. The leader answers ACCEPTED or DUPLICATE, never
-                # counts it twice.
-                old = self.unacked[r]
-                req = pb.SubmitUpdateRequest()
-                req.CopyFrom(old)
-                req.fence.CopyFrom(msg.fence)
-                asyncio.create_task(self._submit(req, resubmit=True))
+            elif r in self.unacked and r not in self.inflight:
+                # A (new) leader re-announced a round we already submitted for: resubmit the same
+                # update under the newest fence. The leader answers ACCEPTED or DUPLICATE, never
+                # counts it twice. A call still in flight re-fences itself if it fails.
+                asyncio.create_task(self._submit(self.unacked[r], resubmit=True))
+            # else: still training r (it submits under the fence just noted), or already done.
+        elif kind == "round_aborted":
+            self._round_aborted(msg)
         elif kind == "key_roster":
             asyncio.create_task(self._sa_share_keys(msg))
         elif kind == "share_bundle":
@@ -230,8 +308,27 @@ class ClientNode:
             return True
         return False
 
+    def _round_aborted(self, msg: pb.RoundAborted) -> None:
+        """The leader aborted round r (it reopens under a new id): drop everything of r. Training
+        in progress stops at its next step (should_stop), queued work skips r, the SecAgg
+        secrets of r are forgotten, and its update is never (re)submitted."""
+        r = msg.fence.round_id
+        self.aborted.add(r)
+        had_unacked = self.unacked.pop(r, None) is not None
+        fut = self.sa_trained.pop(r, None)
+        if fut is not None and not fut.done():
+            fut.cancel()
+        self.sa.pop(r, None)
+        self.sa_meta.pop(r, None)
+        self.fences.pop(r, None)
+        self._event(kind="round_aborted", round_id=r, term=msg.fence.term, reason=msg.reason,
+                    busy=r in self.busy, dropped_unacked=had_unacked)
+        log.info("%s: round %d aborted by the leader (%s)", self.cid, r, msg.reason)
+
     async def _do_round(self, rs: pb.RoundStart) -> None:
         r = rs.fence.round_id
+        if r in self.aborted:
+            return
         if self.crash_round is not None and r >= self.crash_round:
             log.warning("%s: crashing at round %d", self.cid, r)
             self._event(kind="crash", round_id=r)
@@ -242,6 +339,9 @@ class ClientNode:
         if rs.secagg:
             await self._sa_begin(rs)  # advertise keys right away; training runs meanwhile
         async with self.round_lock:
+            if r in self.aborted:
+                self._event(kind="round", round_id=r, status="skipped_aborted")
+                return
             if r < self.newest_round:
                 # A newer round was announced while this one waited behind a slow one: it is
                 # certainly late, so do not even start. (The round in flight still finishes and
@@ -250,7 +350,14 @@ class ClientNode:
                 if r in self.sa_trained:
                     self.sa_trained[r].cancel()
                 return
-            await self._train_and_submit(rs)
+            try:
+                await self._train_and_submit(rs)
+            except Exception as e:  # e.g. CUDA OOM, blob store down: record it, keep serving rounds
+                log.exception("%s round %d failed", self.cid, r)
+                self._event(kind="round", round_id=r, status=f"failed:{type(e).__name__}", error=str(e)[:200])
+                fut = self.sa_trained.get(r)
+                if fut is not None and not fut.done():
+                    fut.cancel()
 
     async def _train_and_submit(self, rs: pb.RoundStart) -> None:
         r = rs.fence.round_id
@@ -259,27 +366,32 @@ class ClientNode:
         model = bytes_to_vector(model_bytes, self.device)
         ctx = RoundContext(r, self.seed, model, self.cfg, client_id=self.cid, n_samples=len(self.shard),
                            min_participants=int(self.cfg["round"]["min_participants"]))
-        if self.abandon_stale:
-            ctx.extra["should_stop"] = lambda: self.newest_round > r
+        ctx.extra["should_stop"] = lambda: r in self.aborted or (self.abandon_stale and self.newest_round > r)
         t_train = time.monotonic()
         delta, n_k, loss = await asyncio.to_thread(self.trainer.train, model, self.shard, ctx)
         train_s = time.monotonic() - t_train
         if self.slowdown > 1.0:  # a slower device takes proportionally longer
             await asyncio.sleep((self.slowdown - 1.0) * train_s)
+        if r in self.aborted:
+            self._event(kind="round", round_id=r, status="abandoned_aborted", train_s=train_s)
+            return
         if self.abandon_stale and self.newest_round > r:
             self._event(kind="round", round_id=r, status="abandoned_stale", train_s=train_s)
             if r in self.sa_trained:
                 self.sa_trained[r].cancel()
             return
         if rs.secagg:  # the masked upload happens once the ShareBundle arrives
-            self.sa_trained[r].set_result((delta.cpu(), n_k, loss, train_s, len(model_bytes), t0))
+            fut = self.sa_trained.get(r)
+            if fut is not None and not fut.done():
+                fut.set_result((delta.cpu(), n_k, loss, train_s, len(model_bytes), t0))
             return
 
         weight = float(n_k) if self.cfg["aggregation"]["weighting"] == "samples" else 1.0
         data = vector_to_bytes(delta.cpu())
         update_hash, replicas = await asyncio.to_thread(self.blobs.put, data, "update")
-        req = pb.SubmitUpdateRequest(fence=rs.fence, client_id=self.cid, update_hash=update_hash,
-                                     n_samples=n_k, weight=weight, bytes_down=len(model_bytes),
+        req = pb.SubmitUpdateRequest(fence=self._newest_fence(rs.fence), client_id=self.cid,
+                                     update_hash=update_hash, n_samples=n_k, weight=weight,
+                                     bytes_down=len(model_bytes),
                                      bytes_up=len(data))
         status = await self._submit(req)
         self._event(kind="round", round_id=r, status=status, update_hash=update_hash, n=n_k,
@@ -291,9 +403,25 @@ class ClientNode:
     async def _sa_begin(self, rs: pb.RoundStart) -> None:
         """SecAgg round 0: fresh keys for this round, advertised to the leader."""
         r, p = rs.fence.round_id, rs.secagg_params
-        if r in self.sa:
+        if r in self.sa or r in self.aborted:
             return
-        self.sa[r] = SecAggClient(self.cid, r, p.group_id, p.threshold, self.reveals)
+        kw = {}
+        if p.neighbours:  # SecAgg+: mask and share only with this client's graph neighbours
+            if _SA_NEIGHBOURS:
+                kw["neighbours"] = list(p.neighbours)
+            else:
+                self._event(kind="sa_neighbours_ignored", round_id=r, n=len(p.neighbours))
+        sa = SecAggClient(self.cid, r, p.group_id, p.threshold, self.reveals, **kw)
+        plus = self.cfg.get("secagg", {}).get("plus", {})
+        if plus.get("enabled") and hasattr(sa, "check_graph"):
+            # SecAgg+: refuse a graph or threshold that differs from the one implied by the logged group.
+            try:
+                sa.check_graph(self.seed, sorted(p.group_members), int(plus.get("degree", 0)),
+                               plus.get("t_frac"))
+            except SecAggAbort as e:
+                self._event(kind="sa_graph_refused", round_id=r, reason=str(e))
+                return
+        self.sa[r] = sa
         self.sa_meta[r] = (p.scale_bits, len(p.group_members))
         self.sa_trained[r] = asyncio.get_running_loop().create_future()
         for old in [k for k in self.sa if k < r - 2]:  # keep a little history for failovers
@@ -354,9 +482,11 @@ class ClientNode:
             return
         data = vector_to_bytes(torch.from_numpy(y.view(np.int32)))
         update_hash, replicas = await asyncio.to_thread(self.blobs.put, data, "update")
-        req = pb.SubmitUpdateRequest(fence=msg.fence, client_id=self.cid, update_hash=update_hash,
-                                     n_samples=n_k, weight=w, masked=True, bytes_down=bytes_down,
-                                     bytes_up=len(data))
+        if r in self.aborted:
+            return
+        req = pb.SubmitUpdateRequest(fence=self._newest_fence(msg.fence), client_id=self.cid,
+                                     update_hash=update_hash, n_samples=n_k, weight=w, masked=True,
+                                     bytes_down=bytes_down, bytes_up=len(data))
         status = await self._submit(req)
         self._event(kind="round", round_id=r, status=status, update_hash=update_hash, n=n_k, loss=loss,
                     train_s=train_s, total_s=time.monotonic() - t0, replicas=replicas, masked=True,
@@ -389,20 +519,49 @@ class ClientNode:
                 "REJECTED_BAD_HASH"}
 
     async def _submit(self, req: pb.SubmitUpdateRequest, resubmit: bool = False) -> str:
-        """Submit, remembering the request until some leader gives a definite answer.
-        NOT_LEADER, a stale-term rejection or a lost call keep it for resubmission once the
-        client has found the new leader."""
+        """Submit under the newest known fence, remembering the request until some leader gives
+        a definite answer. If the answer is not definite (REJECTED_STALE_TERM, NOT_LEADER, a lost
+        call) and a newer fence for the round arrived meanwhile, resend at once under it;
+        otherwise keep it in `unacked` for the next RoundStart of the round (or a reconnect that
+        knows a newer fence). Only one update blob is ever submitted per round."""
         r = req.fence.round_id
-        self.unacked[r] = req
+        if r in self.aborted:
+            return "aborted"
+        first = self.submitted.setdefault(r, req.update_hash)
+        if first != req.update_hash:  # must never happen: it would earn REJECTED_CONFLICT
+            self._event(kind="submit_refused", round_id=r, update_hash=req.update_hash, first=first)
+            log.error("%s: refusing a second, different update for round %d", self.cid, r)
+            return "refused_different_update"
+        self.inflight.add(r)
+        status = "not_sent"
         try:
-            ack = await self._call("SubmitUpdate", req)
-            status = pb.Status.Name(ack.ack.status)
-            if ack.fence.term:
-                self._see_term(ack.fence.term)
-        except grpc.aio.AioRpcError as e:
-            status = f"rpc_error:{e.code().name}"
-        if status in self.DEFINITE:
-            self.unacked.pop(r, None)
+            for attempt in range(MAX_REFENCE):
+                fence = self._newest_fence(req.fence)
+                if fence.term > req.fence.term:
+                    new = pb.SubmitUpdateRequest()
+                    new.CopyFrom(req)
+                    new.fence.CopyFrom(fence)
+                    req = new
+                self.unacked[r] = req
+                try:
+                    ack = await self._call("SubmitUpdate", req)
+                    status = pb.Status.Name(ack.ack.status)
+                    if ack.fence.term:
+                        self._see_term(ack.fence.term)
+                except grpc.aio.AioRpcError as e:
+                    status = f"rpc_error:{e.code().name}"
+                if r in self.aborted:  # aborted while the call was out: forget it either way
+                    self.unacked.pop(r, None)
+                    return status
+                if status in self.DEFINITE:
+                    self.unacked.pop(r, None)
+                    break
+                if not self._has_newer_fence(req):
+                    break  # wait in unacked for a RoundStart (or reconnect) with a newer fence
+                self._event(kind="refence", round_id=r, status=status, old_term=req.fence.term,
+                            new_term=self._newest_fence(req.fence).term, attempt=attempt)
+        finally:
+            self.inflight.discard(r)
         if resubmit:
             self._event(kind="resubmit", round_id=r, status=status, term=req.fence.term)
             log.info("%s resubmitted round %d: %s", self.cid, r, status)
@@ -418,8 +577,10 @@ def main(argv: list[str] | None = None) -> None:
     a = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
     cfg = load_config(a.config, a.overrides)
-    state_dir = Path(a.state_dir or cfg["deploy"]["state_dir"]) / "clients"
-    asyncio.run(ClientNode(cfg, a.index, state_dir).run())
+    root = Path(a.state_dir or cfg["deploy"]["state_dir"])
+    # Live observability: this process's records are tagged with its client id.
+    emit.configure(root / "obs", node=client_id(a.index), push=(cfg.get("obs") or {}).get("push"))
+    asyncio.run(ClientNode(cfg, a.index, root / "clients").run())
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 """Post-run invariant checkers C1 to C10 (workflow section 10).
 
-    python -m dfl.checkers.post RUN_DIR [RUN_DIR ...]
+    python -m dfl.checkers.post RUN_DIR [RUN_DIR ...] [--state-dir DIR] [--skew-ms MS]
 
 Reads only what a deployed run leaves behind: each replica's Raft log (or the single-node
 log), the coordinator's submission audit and events, the clients' event logs (including
@@ -11,6 +11,13 @@ never committed, so the checker trusts only the longest prefix on which a majori
 replicas agree (same index and term). At the end of a successful run the final leader has
 committed an entry of its own term, so by log matching that prefix is exactly what committed.
 
+Where state lives: --state-dir if given, else RUN_DIR/state when it exists (the layout that
+dfl.deploy.collect merge builds), else the config's deploy.state_dir. Blobs are read from the
+sibling blobs/ directory. Event and audit files are globbed (coordinator_events*.jsonl,
+submissions*.jsonl), so per-node copies may sit side by side. ChaosMark log entries (committed
+failpoint firings) are not round transitions and are skipped by the replay. --skew-ms widens the
+C5 deadline comparison when the accepting leader's clock may differ from the opening leader's.
+
   C1  at most one leader per term                       coordinator events
   C2  an update counts only in its round, at most once  replayed log + audit
   C3  applied delta = aggregate of the logged inputs    blobs (plain: recomputed from updates;
@@ -19,7 +26,8 @@ committed an entry of its own term, so by log matching that prefix is exactly wh
   C5  late or stale-term uploads never accepted         audit vs logged deadlines and terms
   C6  a round commits only with >= K contributing inputs           replayed log
   C7  no client reveals both share types for one peer in a round   client reveal events
-  C8  masked sum = plain sum                            N/A here: enforced by tests/test_secagg.py
+  C8  masked sum = plain sum                            N/A here: the plain inputs are never logged
+                                                        (that is the point); tests/test_secagg.py
   C9  unmasking only after the survivor sets are committed         events vs log indices
   C10 same config and seed => same final model hash     across runs given on the command line
 """
@@ -51,14 +59,22 @@ def _jsonl(path: Path) -> list[dict]:
     return [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines() if x.strip()]
 
 
+def _jsonl_glob(d: Path, pattern: str) -> list[dict]:
+    rows = [e for f in sorted(d.glob(pattern)) for e in _jsonl(f)]
+    return sorted(rows, key=lambda e: e.get("t", 0.0))
+
+
 class RunView:
-    def __init__(self, run_dir: Path):
+    def __init__(self, run_dir: Path, state_dir: Path | None = None, skew_ms: float = 0.0):
         self.dir = Path(run_dir)
         self.cfg = yaml.safe_load((self.dir / "config.yaml").read_text())
         self.meta = json.loads((self.dir / "meta.json").read_text()) if (self.dir / "meta.json").exists() else {}
-        self.state_dir = Path(self.cfg["deploy"]["state_dir"])
-        self.events = _jsonl(self.dir / "coordinator_events.jsonl")
-        self.audit = _jsonl(self.dir / "submissions.jsonl")
+        if state_dir is None:
+            state_dir = self.dir / "state" if (self.dir / "state").is_dir() else Path(self.cfg["deploy"]["state_dir"])
+        self.state_dir = Path(state_dir)
+        self.skew_ms = float(skew_ms)
+        self.events = _jsonl_glob(self.dir, "coordinator_events*.jsonl")
+        self.audit = _jsonl_glob(self.dir, "submissions*.jsonl")
         self.client_events = [e for f in sorted((self.state_dir / "clients").glob("*.jsonl")) for e in _jsonl(f)]
         self.logs = self._read_logs()          # replica -> [(term, command bytes)]
         self.committed = self._majority_prefix()
@@ -113,6 +129,8 @@ class RunView:
                 continue  # leader no-op
             c = pb.RoundCommand.FromString(cmd)
             kind = c.WhichOneof("cmd")
+            if kind is None or kind == "chaos":
+                continue  # ChaosMark: a committed failpoint firing, not a round transition
             body = getattr(c, kind)
             if sm.apply(i, c):
                 index_of[(body.round_id, kind, getattr(body, "group_id", 0))] = i
@@ -187,6 +205,7 @@ def c4(v: RunView):
 
 
 def c5(v: RunView):
+    skew = float(getattr(v, "skew_ms", 0.0))
     bad = []
     for e in v.audit:
         if e["status"] != "ACCEPTED":
@@ -194,13 +213,18 @@ def c5(v: RunView):
         r = v.sm.rounds.get(e["round_id"])
         if r is None:
             continue
-        if e["t"] * 1000 > r.deadline_unix_ms + 1:
+        if e["t"] * 1000 > r.deadline_unix_ms + 1 + skew:
             bad.append((e["round_id"], e["client_id"], "after deadline"))
         if e["fence_term"] < e["term"]:
             bad.append((e["round_id"], e["client_id"], "stale term"))
+    for r in v.sm.rounds.values():  # the log's own arrival stamps (leader clock), when present
+        for cid, a in r.accepted.items():
+            if getattr(a, "arrival_ms", 0) and a.arrival_ms > r.deadline_unix_ms + 1 + skew:
+                bad.append((r.round_id, cid, "logged arrival after deadline"))
     late = sum(1 for e in v.audit if e["status"] in ("REJECTED_LATE", "REJECTED_STALE_TERM"))
-    return (FAIL, f"accepted late or stale: {bad[:5]}") if bad else \
-        (PASS, f"0 late/stale accepted; {late} correctly rejected")
+    tol = f" (skew tolerance {skew:g} ms)" if skew else ""
+    return (FAIL, f"accepted late or stale: {bad[:5]}{tol}") if bad else \
+        (PASS, f"0 late/stale accepted; {late} correctly rejected{tol}")
 
 
 def c6(v: RunView):
@@ -236,7 +260,9 @@ def c7(v: RunView):
 
 
 def c8(v: RunView):
-    return NA, "test mode only; enforced exactly by tests/test_secagg.py"
+    if not any(r.secagg for r in v.sm.rounds.values()):
+        return NA, "no SecAgg rounds; plain aggregates are recomputed bit-exactly by C3"
+    return NA, "plain inputs of masked rounds are never logged; enforced by tests/test_secagg.py"
 
 
 def c9(v: RunView):
@@ -286,8 +312,10 @@ def check_run(v: RunView) -> dict[str, tuple[str, str]]:
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("runs", nargs="+")
+    ap.add_argument("--state-dir", default=None, help="override where replica and client state lives")
+    ap.add_argument("--skew-ms", type=float, default=0.0, help="C5: tolerated clock skew between leaders")
     a = ap.parse_args(argv)
-    views = [RunView(Path(r)) for r in a.runs]
+    views = [RunView(Path(r), Path(a.state_dir) if a.state_dir else None, a.skew_ms) for r in a.runs]
     any_fail = False
     for v in views:
         res = check_run(v)

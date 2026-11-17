@@ -1,0 +1,15 @@
+# Live-demo act 3: SecAgg+ (Harary neighbourhoods) on, and client index 2 dies right after sending its
+# key shares in round 1 (sim.sa_drop_after_share), so the server must rebuild its pairwise masks from
+# the survivors' shares. The leader kill during unmasking comes from experiments/chaos/demo_secagg_failover.yaml.
+# The dashboard reads secagg.enabled from this file (its live checkers need it), so keep the flags here.
+base: plain.yaml
+name: demo_secagg
+rounds: 5
+clients: {n: 6}
+secagg:
+  enabled: true
+  plus: {enabled: true}
+  keys_timeout_s: 15.0
+  unmask_timeout_s: 15.0
+sim:
+  sa_drop_after_share: {2: 1}

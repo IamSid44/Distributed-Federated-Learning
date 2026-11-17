@@ -1,0 +1,23 @@
+# Shared settings for the CIFAR-10 spec experiments (cifar_e1 ... cifar_e9): N >= 50 clients and
+# real partial participation (cohort_size < N), so non-IID client drift is not washed out.
+# Hardware: GPU cluster (2x RTX PRO 6000); the sweeps also run on one GPU laptop, only slower.
+# cifar_gn_cnn: 3 conv + GroupNorm blocks, no BatchNorm (functional_call / vmap friendly); ~0.19M params.
+# lr 0.05, no momentum, batch 32 is the usual FedAvg-on-CIFAR setting for a net of this size.
+dataset: {name: cifar10}
+clients: {n: 100}
+rounds: 300
+eval: {every: 2}
+train:
+  model: cifar_gn_cnn
+  local_epochs: 2
+  batch_size: 32
+  lr: 0.05
+  momentum: 0.0
+  weight_decay: 0.0
+round:
+  cohort_size: 20
+  min_participants: 14
+aggregation:
+  aggregator: fedavg
+  weighting: samples
+emulation: {batched: true}

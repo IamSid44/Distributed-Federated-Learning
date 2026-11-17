@@ -1,0 +1,22 @@
+# E10 smoke test: tiny random Qwen2 (real Qwen2.5 tokenizer), real Dolly data, 2 rounds, CPU is fine.
+#   python -m dfl.fedlora.run --config experiments/e10/smoke.yaml [fedlora.method=flora]
+# Fully offline variant (no Hub access at all): fedlora.model=random:tiny fedlora.data=synthetic
+base: base.yaml
+name: e10_smoke
+device: cpu
+rounds: 2
+clients: {n: 8}
+split: {kind: one_category}
+round: {cohort_size: 3, min_participants: 2}
+fedlora:
+  model: trl-internal-testing/tiny-Qwen2ForCausalLM-2.5
+  max_len: 128
+  max_train: 400
+  eval_per_category: 5
+  local_steps: 2
+  batch_size: 2
+  rank: 4
+  alpha: 8
+  eval_every: 1
+  rouge_n: 4
+  rouge_max_new_tokens: 16

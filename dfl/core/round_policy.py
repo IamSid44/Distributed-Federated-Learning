@@ -1,9 +1,13 @@
-﻿"""Round timing and participation rules, shared by the emulator and the real coordinator.
+"""Round timing and participation rules, shared by the emulator and the real coordinator.
 
     Deadline T: fixed, or adaptive = clamp(mult * median of recent round times, min_s, cap_s).
     At T: commit if accepted >= K.
           Otherwise extend once by T * extension_frac; at the new deadline commit if >= K,
           else ABORT (the round reopens under a new round_id with a fresh cohort).
+
+The adaptive history is rebuilt from the log on every leader change (`rebuild`), from
+the open and arrival times the leader logs with each round, so a new leader picks the
+same deadline the old one would have.
 """
 
 from __future__ import annotations
@@ -50,6 +54,16 @@ class DeadlinePolicy:
         if client_round_times:
             self.history.append(statistics.median(client_round_times))
 
+    def rebuild(self, sm: Any) -> None:
+        """Reset the history to what observing every closed round of `sm` (a
+        RoundStateMachine) in round order gives. A leader observes each round once, when its
+        collection closes, with `round_arrivals`; rounds closed before collection (aborted
+        in KEYS) have no arrivals and add nothing either way."""
+        self.history.clear()
+        for _rid, r in sorted(sm.rounds.items()):
+            if r.closed:
+                self.observe(round_arrivals(r))
+
     def decide(self, arrivals: dict[str, float], k: int) -> RoundDecision:
         """Apply deadline, single extension and minimum participation K.
 
@@ -66,6 +80,13 @@ class DeadlinePolicy:
         late = sorted(c for c, a in arrivals.items() if a > t and math.isfinite(a))
         outcome = Outcome.COMMIT if len(on_time) >= k else Outcome.ABORT
         return RoundDecision(outcome, t, extended, on_time, late)
+
+
+def round_arrivals(r: Any) -> list[float]:
+    """Seconds from a round's logged open time to each logged acceptance (sorted clients)."""
+    if not r.opened_unix_ms:
+        return []
+    return [(a.arrival_ms - r.opened_unix_ms) / 1000.0 for _c, a in sorted(r.accepted.items()) if a.arrival_ms]
 
 
 def cohort_size(cfg_round: dict[str, Any], n_alive: int) -> int:

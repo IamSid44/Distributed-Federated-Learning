@@ -79,7 +79,10 @@ DEFAULTS: dict[str, Any] = {
         "replicas": [],                    # Raft mode: [{id, client: host:port, raft: host:port}, ...]
         "blobs": ["127.0.0.1:7100", "127.0.0.1:7101"],
         "state_dir": "state",          # coordinator log and client state, under the run dir
-        "client_device": "auto",       # cuda when available (5 clients ~ 2.5 GB), else cpu
+        # F7: cpu. Many client processes share one GPU (4 GB laptop: cuDNN/OOM failures) and the spec
+        # classifier trains fine on CPU. "auto" picks cuda when available; E0 needs the same device as
+        # the emulation run, so experiments/e0 pins device: cpu.
+        "client_device": "cpu",
         "abandon_stale": False,        # False: a late client still submits and is REJECTED_LATE
         "coordinator_device": "cpu",
         "heartbeat_s": 2.0,
@@ -102,9 +105,58 @@ DEFAULTS: dict[str, Any] = {
         "weight_ref": 65536,         # client sends w = n_k / weight_ref (<= 1) and w * delta
         "keys_timeout_s": 10.0,      # per key round (advertise, share)
         "unmask_timeout_s": 10.0,
+        # SecAgg+ (Bell et al. 2020): each member masks with and shares keys to its neighbours in a
+        # seeded Harary graph of degree k instead of the whole group.
+        "plus": {
+            "enabled": False,
+            "degree": 0,             # k; 0: 2*ceil(log2 n), made even and capped at n - 1
+            "t_frac": 0.5,           # t = max(2, ceil(t_frac * k) + 1), capped at k + 1
+        },
     },
+    # Update compression (WP12), FL uplink and gossip exchange. Incompatible with SecAgg.
+    "compress": {
+        "kind": "none",              # none | topk | randk | qsgd | sign
+        "k_frac": 0.01,              # topk / randk: fraction of coordinates kept
+        "bits": 4,                   # qsgd: quantization bits
+        "error_feedback": True,      # keep the compression residual and add it to the next update
+        # rand-k / QSGD form: True unbiased (rand-k scaled by d/k), False contraction (error feedback,
+        # CHOCO gossip). None: unbiased without error feedback, contraction with it.
+        "rescale": None,
+    },
+    # Emulation engine: batched trains a chunk of clients at once with torch.func.vmap.
+    "emulation": {"batched": False, "chunk": 256},
+    # Decentralized learning (E13): D-PSGD over a fixed topology with SWIM membership.
+    "gossip": {
+        "topology": "ring",          # ring | torus | regular | exponential | complete
+        "degree": 4,                 # regular: random d-regular graph
+        "mode": "sync",              # sync | async
+        "steps": 200,                # gossip steps (sync) or per-node exchanges (async)
+        "local_steps": 1,            # SGD steps between exchanges
+        "churn": {"leave_rate": 0.0, "join_rate": 0.0,   # per node per step
+                  "min_alive": 2, "events": []},         # events: scheduled [{step, leave|join: [...]}]
+        # Read by dfl.gossip.dpsgd (its EXTRA_DEFAULTS mirror these; here so they are hashed and validated).
+        "rewire": True,              # rebuild the topology over the survivors after churn
+        "detect_steps": 0,           # steps before membership notices a departure
+        "eval_nodes": 8,             # nodes whose own model is evaluated each eval step
+        "compress_gamma": 1.0,       # CHOCO consensus step size when a compressor is set
+        "swim": {"period_s": 1.0, "ping_timeout_s": 0.3, "indirect_k": 3, "suspect_s": 3.0},
+    },
+    # Federated LoRA fine-tuning (E10): one Dolly-15k category per domain.
+    "fedlora": {
+        "model": "Qwen/Qwen2.5-0.5B",
+        "rank": 16,
+        "alpha": 32,
+        "method": "naive",           # naive (average A and B) | ffa (freeze A) | flora (stack) | full
+        "max_len": 512,
+        "domains": ["open_qa", "general_qa", "classification", "closed_qa", "brainstorming",
+                    "information_extraction", "summarization", "creative_writing"],
+    },
+    # Observability: push events to a collector at host:port (env DFL_OBS_ADDR wins). None: local only.
+    "obs": {"push": None},
     # Asynchronous FedBuff (WS5, emulation, plain mode only); `rounds` then counts server steps.
-    "async": {"enabled": False, "concurrency": 10, "buffer": 10},
+    # Staleness discount s(tau) = (1 + tau)^-staleness_exponent scales an update before the configured
+    # aggregator (fedavg) averages the buffer with the usual sample weights; 0 disables the discount.
+    "async": {"enabled": False, "concurrency": 10, "buffer": 10, "staleness_exponent": 0.5},
     # Differential privacy (WS4, emulation): see dfl.plugins.transforms for the modes.
     "dp": {
         "mode": "off",               # off | clip | central | distributed
@@ -118,7 +170,8 @@ DEFAULTS: dict[str, Any] = {
     # Byzantine clients (WS3, emulation). fraction of N is malicious, chosen once per run.
     "attack": {"name": "none", "fraction": 0.0, "params": {}, "start_round": 0},
     # Deterministic fault injection. failpoints: [{round: 3, point: after_aggregated}, ...]
-    "chaos": {"failpoints": []},
+    # scenario: path to a chaos timeline YAML (deployment, dfl.chaos), None: no scenario.
+    "chaos": {"failpoints": [], "scenario": None},
 }
 
 
@@ -183,6 +236,72 @@ def validate(cfg: dict[str, Any]) -> None:
         raise ValueError("round.deadline.policy must be fixed or adaptive")
     if int(cfg["train"]["local_epochs"]) < 1:
         raise ValueError("train.local_epochs must be >= 1")
+    _validate_extensions(cfg)
+    from dfl.plugins.modes import check_config  # lazy: pulls in the aggregator plugins (torch)
+
+    check_config(cfg)
+
+
+COMPRESS_KINDS = ("none", "topk", "randk", "qsgd", "sign")
+GOSSIP_TOPOLOGIES = ("ring", "torus", "regular", "exponential", "complete")
+FEDLORA_METHODS = ("naive", "ffa", "flora", "full")
+PLAIN_AGGREGATORS = ("fedavg", "fedprox")  # FedBuff applies a plain buffered mean, nothing else
+
+
+def _check(ok: bool, msg: str) -> None:
+    if not ok:
+        raise ValueError(msg)
+
+
+def _validate_extensions(cfg: dict[str, Any]) -> None:
+    sa = cfg["secagg"]
+    plus = sa["plus"]
+    if plus["enabled"]:
+        _check(bool(sa["enabled"]), "secagg.plus.enabled requires secagg.enabled")
+    deg = int(plus["degree"])
+    _check(deg >= 0 and deg % 2 == 0, "secagg.plus.degree must be 0 (auto) or a positive even number")
+    _check(0 < float(plus["t_frac"]) <= 1, "secagg.plus.t_frac must be in (0, 1]")
+
+    c = cfg["compress"]
+    _check(c["kind"] in COMPRESS_KINDS, f"compress.kind must be one of {COMPRESS_KINDS}")
+    _check(0 < float(c["k_frac"]) <= 1, "compress.k_frac must be in (0, 1]")
+    _check(1 <= int(c["bits"]) <= 16, "compress.bits must be in [1, 16]")
+    _check(c["rescale"] is None or isinstance(c["rescale"], bool), "compress.rescale must be true, false or null")
+    if c["kind"] != "none":
+        _check(not sa["enabled"], "compress is incompatible with secagg (masked sums need dense updates)")
+
+    if cfg["async"]["enabled"]:
+        a = cfg["async"]
+        _check(int(a["concurrency"]) >= 1 and int(a["buffer"]) >= 1, "async.concurrency and async.buffer must be >= 1")
+        _check(float(a["staleness_exponent"]) >= 0, "async.staleness_exponent must be >= 0")
+        agg = cfg["aggregation"]["aggregator"]
+        _check(agg in PLAIN_AGGREGATORS, f"async (FedBuff) is incompatible with robust aggregator {agg!r}")
+
+    _check(int(cfg["emulation"]["chunk"]) >= 1, "emulation.chunk must be >= 1")
+
+    g = cfg["gossip"]
+    _check(g["topology"] in GOSSIP_TOPOLOGIES, f"gossip.topology must be one of {GOSSIP_TOPOLOGIES}")
+    _check(g["mode"] in ("sync", "async"), "gossip.mode must be sync or async")
+    _check(int(g["degree"]) >= 1, "gossip.degree must be >= 1")
+    _check(int(g["detect_steps"]) >= 0 and int(g["eval_nodes"]) >= 1,
+           "gossip.detect_steps must be >= 0 and gossip.eval_nodes >= 1")
+    _check(float(g["compress_gamma"]) > 0, "gossip.compress_gamma must be > 0")
+    _check(int(g["steps"]) >= 1 and int(g["local_steps"]) >= 1, "gossip.steps and gossip.local_steps must be >= 1")
+    for k in ("leave_rate", "join_rate"):
+        _check(0 <= float(g["churn"][k]) <= 1, f"gossip.churn.{k} must be in [0, 1]")
+    sw = g["swim"]
+    _check(0 < float(sw["ping_timeout_s"]) < float(sw["period_s"]), "gossip.swim: need 0 < ping_timeout_s < period_s")
+    _check(int(sw["indirect_k"]) >= 0 and float(sw["suspect_s"]) > 0, "gossip.swim: indirect_k >= 0, suspect_s > 0")
+
+    f = cfg["fedlora"]
+    _check(f["method"] in FEDLORA_METHODS, f"fedlora.method must be one of {FEDLORA_METHODS}")
+    _check(int(f["rank"]) >= 1 and int(f["max_len"]) >= 1, "fedlora.rank and fedlora.max_len must be >= 1")
+
+    push = cfg["obs"]["push"]
+    _check(push is None or (isinstance(push, str) and push.rpartition(":")[2].isdigit()),
+           "obs.push must be null or host:port")
+    scen = cfg["chaos"].get("scenario")
+    _check(scen is None or isinstance(scen, str), "chaos.scenario must be null or a path")
 
 
 def config_hash(cfg: dict[str, Any]) -> str:

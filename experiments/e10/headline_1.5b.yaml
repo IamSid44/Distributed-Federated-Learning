@@ -1,0 +1,25 @@
+# E10 headline on Qwen2.5-1.5B: the four federated methods on the hardest split plus the centralized
+# reference, 50 rounds, three seeds each (15 array tasks). Cut seeds 1-2 of `full` first if short on GPU time.
+#   sbatch --array=0-14 scripts/slurm/e10_gpu.sbatch experiments/e10/headline_1.5b.yaml
+base: base.yaml
+name: e10h
+seeds: [0, 1, 2]
+fixed:
+  fedlora.model: Qwen/Qwen2.5-1.5B
+  rounds: 50
+  fedlora.eval_every: 10
+axes:
+  split:
+    onecat: {split.kind: one_category}
+  method:
+    naive: {fedlora.method: naive}
+    ffa: {fedlora.method: ffa}
+    flora: {fedlora.method: flora}
+    full: {fedlora.method: full, fedlora.lr: 1.0e-5}
+extra:
+  - {split: iid, method: central}
+extra_axes:
+  split:
+    iid: {split.kind: iid}
+  method:
+    central: {fedlora.centralized: true}

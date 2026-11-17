@@ -1,0 +1,23 @@
+# E12: exact vs approximate unlearning of one client (dfl.unlearning). 10 clients, K = 5, 30 rounds, the
+# forgotten client (index 0, holding canaries) joins at round `join`. Four models per run: original,
+# full retrain without it, exact rollback + re-execution, FedEraser. Reported (analysis/e12.py): test
+# accuracy, membership-inference AUC and fit on the forgotten data, wall time and client samples of each
+# method, and whether exact == retrain bit for bit.
+# Axes (one at a time, around the default join 10, E = 2, dt = 2):
+#   join   when the client first participates: later joins make rollback cheaper
+#   epochs train.local_epochs (the sample cost of retraining scales with E; no longer hardcoded to 2)
+#   dt     FedEraser stores every dt-th round
+#   python -m dfl.grid experiments/e12/grid.yaml --runner unlearning   (or: python -m dfl.exp E12)
+# Cost: each run trains 4 small CNNs for 30 rounds on MNIST; minutes on a CPU node.
+base: ../spec_base.yaml
+name: e12
+seeds: [0, 1, 2]
+axes:
+  variant:
+    base: null
+    join5: {unlearning.join: 5}
+    join20: {unlearning.join: 20}
+    e1: {train.local_epochs: 1}
+    e4: {train.local_epochs: 4}
+    dt1: {unlearning.dt: 1}
+    dt4: {unlearning.dt: 4}

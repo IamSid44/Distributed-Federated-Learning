@@ -1,0 +1,47 @@
+# E8 (CIFAR-10): which defense survives which attack, at which malicious fraction?
+# N = 100 clients, cohort 30 per round (K = 20), E = 1, 100 rounds, Dirichlet(0.5) label skew so the
+# clean-accuracy cost of each defense under non-IID data shows up too. Seeds 0, 1, 2.
+# 7 defenses x 5 attacks x 3 fractions + 7 clean baselines = 112 configs, 336 runs.
+#   python -m dfl.grid experiments/e8/cifar_grid.yaml ; python analysis/e8.py --tag cifar
+# Expected runtime: 336 runs x about 2.5 min sequential (30 clients x 16 steps x 100 rounds) on one RTX
+# PRO 6000, about 14 h; roughly 4-5 h with emulation.batched. dfl.grid skips finished runs, so two GPUs can
+# work on the same grid file started with different CUDA_VISIBLE_DEVICES only if sharded (dfl.grid --shard i/n,
+# when available); otherwise run copies with disjoint `seeds`. Target hardware: GPU cluster.
+base: ../cifar_base.yaml
+name: cifar_e8
+seeds: [0, 1, 2]
+fixed:
+  rounds: 100
+  eval.every: 5
+  round.cohort_size: 30
+  round.min_participants: 20
+  train.local_epochs: 1
+  split.kind: dirichlet
+  split.alpha: 0.5
+axes:
+  defense:
+    fedavg: {aggregation.aggregator: fedavg}
+    median: {aggregation.aggregator: median}
+    trimmed: {aggregation.aggregator: trimmed_mean, aggregation.params: {beta: 0.3}}
+    krum: {aggregation.aggregator: krum, aggregation.params: {f_frac: 0.3}}
+    multikrum: {aggregation.aggregator: multikrum, aggregation.params: {f_frac: 0.3, multi: 10}}
+    normclip: {aggregation.aggregator: normclip}
+    fltrust: {aggregation.aggregator: fltrust}
+  attack:
+    labelflip: {attack.name: label_flip}
+    signflip: {attack.name: sign_flip, attack.params: {scale: 4.0}}
+    backdoor: {attack.name: backdoor, attack.params: {boost: 3.0}}
+    alie: {attack.name: alie}
+    adaptive: {attack.name: adaptive}
+  frac:
+    f10: {attack.fraction: 0.1}
+    f20: {attack.fraction: 0.2}
+    f30: {attack.fraction: 0.3}
+extra:  # clean baselines: the accuracy each defense costs with no attacker at all
+  - {defense: fedavg, attack: none, frac: f0}
+  - {defense: median, attack: none, frac: f0}
+  - {defense: trimmed, attack: none, frac: f0}
+  - {defense: krum, attack: none, frac: f0}
+  - {defense: multikrum, attack: none, frac: f0}
+  - {defense: normclip, attack: none, frac: f0}
+  - {defense: fltrust, attack: none, frac: f0}
