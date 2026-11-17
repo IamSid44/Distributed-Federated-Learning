@@ -39,6 +39,7 @@ class Accepted:
     n_samples: int
     weight: float
     arrival_ms: int = 0  # leader wall clock at acceptance (timing only; not in accepted_set_hash)
+    base_round: int = 0  # async FedBuff: round whose model the update was trained from (0 when sync)
 
 
 @dataclass
@@ -67,6 +68,12 @@ class RoundState:
     def accepted_set_digest(self) -> str:
         return accepted_set_hash(self.round_id, self.accepted)
 
+    def staleness(self, base_round: int, rounds: dict[int, RoundState]) -> int:
+        """Model versions between an async update's base round and this round: the rounds in
+        [base_round, round_id) that committed. Deterministic from the log on every replica."""
+        return sum(1 for rid in range(int(base_round), self.round_id)
+                   if (x := rounds.get(rid)) is not None and x.phase == Phase.COMMITTED)
+
     def group_of(self, client_id: str) -> int | None:
         for gid, g in self.groups.items():
             if client_id in g["members"]:
@@ -75,8 +82,10 @@ class RoundState:
 
 
 def accepted_set_hash(round_id: int, accepted: dict[str, Accepted]) -> str:
-    """Hash of the accepted set in sorted client order; logged with AGGREGATED, checked by C3."""
-    rows = [[c, a.update_hash, a.n_samples, a.weight] for c, a in sorted(accepted.items())]
+    """Hash of the accepted set in sorted client order; logged with AGGREGATED, checked by C3.
+    An async base round (the input to the staleness discount) is bound in too, when set."""
+    rows = [[c, a.update_hash, a.n_samples, a.weight] + ([a.base_round] if a.base_round else [])
+            for c, a in sorted(accepted.items())]
     return json_hash([round_id, rows])
 
 
@@ -196,6 +205,8 @@ class RoundStateMachine:
             return f"{c.client_id} already accepted"
         if c.weight <= 0:
             return "non-positive weight"
+        if c.base_round > c.round_id:
+            return f"base round {c.base_round} after round {c.round_id}"
         if r.secagg:
             g = r.groups.get(r.group_of(c.client_id))
             if g is None or c.client_id not in (g["key_holders"] or []):
@@ -203,7 +214,7 @@ class RoundStateMachine:
             if g["survivors"] is not None:
                 return f"{c.client_id}: its group's survivor set is already committed"
         r.accepted[c.client_id] = Accepted(c.update_hash, int(c.n_samples), float(c.weight),
-                                           int(c.arrival_ms))
+                                           int(c.arrival_ms), int(c.base_round))
         return None
 
     def _apply_survivors(self, c: pb.SurvivorsCommitted) -> str | None:

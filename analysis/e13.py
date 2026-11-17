@@ -1,241 +1,222 @@
-"""E13: coordinator-free learning (gossip / D-PSGD) and SWIM membership.
+"""E13: update compression. Accuracy vs communication, per compressor.
 
-Reads finished runs named e13_topo_*, e13_churn_* (python -m dfl.gossip.run) and e13_swim*
-(python -m dfl.gossip.swim_sim) and writes, under figures/:
+Reads finished runs e13_compress_* (FL, python -m dfl.grid experiments/e13/compress.yaml) and
+e13_cgossip_* (CHOCO-gossip, python -m dfl.gossip.run --config experiments/e13/compress_gossip.yaml).
+`--tag mnist` reads the MNIST variant instead (mnist_e13_*, experiments/e13/mnist_grid.yaml: the McMahan CNN,
+N = 10, K = 5, 30 rounds; the deploy-mode branch's 8-method table) and prefixes the outputs with mnist_.
 
-  e13_acc_vs_msgs.png       mean-model test accuracy vs messages sent per node, per topology, one panel per N
-  e13_consensus.png         consensus distance (1/n) sum ||x_i - x_bar||^2 vs step (log scale)
-  e13_gap_vs_conv.png       spectral gap of W vs steps to reach a target accuracy, and vs final accuracy
-  e13_summary.csv           per (topology, N, mode): gap, final accuracy (mean model and sampled nodes), msgs, bytes
-  e13_churn.png / .csv      final accuracy vs churn level per topology and detection delay
-  e13_swim_detect.png       SWIM detection / full-dissemination time vs message loss, per N
-  e13_swim_fp.png           false SUSPECT and false DEAD per member-hour vs loss, per suspicion timeout
-  e13_swim_summary.csv
+  e13_compression.png             FL test accuracy vs cumulative uplink MB (log x); left with error feedback,
+                                  right without; the uncompressed run is in both
+  e13_ratio.png                   FL final accuracy vs compression ratio (dense / compressed uplink bytes)
+  e13_summary.csv                 per compressor: ratio, final / best accuracy, uplink MB (total and per
+                                  round), uplink MB to a target accuracy
+  e13_cgossip_acc_vs_bytes.png    gossip mean-model accuracy vs cumulative MB sent per node
+  e13_cgossip_summary.csv         per compressor (and gamma): final accuracy, MB per node, consensus
 
-    python analysis/e13.py
+Target accuracy: TARGET_FRAC (95%) of the uncompressed run's final accuracy. Cumulative uplink bytes are
+exact counts of the wire format in dfl/plugins/compress.py (values + indices / norms / sign bits);
+the downlink is dense in every run and not counted.
+
+    python analysis/e13.py [--tag mnist]
 """
 
 from __future__ import annotations
 
-import json
 import sys
 from pathlib import Path
 
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from common import FIGS, RUNS  # noqa: E402
+from common import FIGS, grid_runs, parse_args  # noqa: E402
 
-TOPOS = ["ring", "torus", "regular", "exponential", "complete"]
-COLORS = dict(zip(TOPOS, ["#d62728", "#ff7f0e", "#2ca02c", "#1f77b4", "#7f7f7f"], strict=True))
-TARGET_FRAC = 0.9  # "converged": mean model within 90% of the best final accuracy at that N
-
-
-def runs(prefix: str):
-    for d in sorted(RUNS.glob(f"*_{prefix}*")):
-        if not (d / "meta.json").exists():
-            continue
-        cfg = yaml.safe_load((d / "config.yaml").read_text())
-        if str(cfg.get("name", "")).startswith(prefix):
-            yield d, cfg, json.loads((d / "meta.json").read_text())
+TARGET_FRAC = 0.95
+KIND_COLOR = {"none": "#000000", "topk": "#d62728", "randk": "#ff7f0e", "qsgd": "#1f77b4", "q8": "#9467bd",
+              "sign": "#2ca02c"}
+KIND_ORDER = ["none", "topk", "randk", "qsgd", "q8", "sign"]
+OUT = ""  # output-name prefix: "" or "mnist_" (--tag mnist)
 
 
-def load_gossip(prefix: str) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """(one row per run, all metric rows) for gossip emulation runs."""
+def label(cfg: dict) -> str:
+    """'topk 1%', 'qsgd 4 bit', ... from the run's compress block."""
+    c = cfg.get("compress") or {}
+    kind = c.get("kind", "none")
+    if kind in ("topk", "randk"):
+        return f"{kind} {float(c['k_frac']) * 100:g}%"
+    if kind == "qsgd":
+        return f"qsgd {int(c['bits'])} bit"
+    if kind == "q8":
+        return "8 bit"
+    return kind
+
+
+def ef_of(cfg: dict) -> bool:
+    c = cfg.get("compress") or {}
+    return c.get("kind", "none") != "none" and bool(c.get("error_feedback", True))
+
+
+def gamma_of(cfg: dict) -> float:
+    return float((cfg.get("gossip") or {}).get("compress_gamma", 1.0))
+
+
+def load_fl(pfx: str = "e13_compress") -> tuple[pd.DataFrame, pd.DataFrame]:
+    """(one row per run, per-round curves with cumulative uplink bytes)."""
     per_run, curves = [], []
-    for d, cfg, meta in runs(prefix):
-        g = cfg["gossip"]
-        ch = g.get("churn") or {}
-        key = {"name": cfg["name"], "topology": g["topology"], "N": int(cfg["clients"]["n"]), "mode": g["mode"],
-               "seed": int(cfg["seed"]), "leave_rate": float(ch.get("leave_rate", 0)),
-               "join_rate": float(ch.get("join_rate", 0)), "detect_steps": int(g.get("detect_steps", 0))}
-        m = pd.read_json(d / "metrics.jsonl", lines=True)
-        if m.empty:
+    for r in grid_runs(pfx):
+        m = r.metrics()
+        up = m["cum_bytes_up_compressed"] if "cum_bytes_up_compressed" in m else m["bytes_up"].cumsum()
+        m = m.assign(cum_up_MB=up / 1e6)
+        ev = m.dropna(subset=["test_acc"])
+        if ev.empty:
             continue
-        curves.append(m.assign(**key))
-        per_run.append({**key, "gap": meta.get("spectral_gap_initial", np.nan),
-                        "final_acc": meta.get("final_test_acc", np.nan),
-                        "node_acc": m["node_acc_mean"].dropna().iloc[-1] if "node_acc_mean" in m else np.nan,
-                        "msgs_per_node": meta.get("msgs_per_node", np.nan),
-                        "MB_per_node": meta.get("bytes_per_node", np.nan) / 1e6,
-                        "final_consensus": float(m["consensus"].iloc[-1]), "sim_clock_s": meta.get("sim_clock_s")})
+        kind = r.cfg["compress"]["kind"]
+        key = {"comp": "-".join(r.parts), "kind": kind, "label": label(r.cfg), "ef": ef_of(r.cfg), "seed": r.seed}
+        sent = float(up.iloc[-1])  # bytes
+        curves.append(ev[["committed_round", "test_acc", "cum_up_MB"]].assign(**key))
+        per_run.append({**key, "final_acc": r.meta.get("final_test_acc", float(ev["test_acc"].iloc[-1])),
+                        "best_acc": float(ev["test_acc"].max()), "uplink_MB": sent / 1e6,
+                        "uplink_MB_per_round": sent / 1e6 / max(1, len(m)),
+                        "ratio": float(m["bytes_up"].sum() / max(sent, 1.0)),
+                        "diverged": bool(r.meta.get("diverged", False)), "rounds": int(ev["committed_round"].max())})
     return pd.DataFrame(per_run), (pd.concat(curves, ignore_index=True) if curves else pd.DataFrame())
 
 
-def topo_figures(df: pd.DataFrame, cur: pd.DataFrame) -> None:
-    sync = cur[cur["mode"] == "sync"]
-    ns = sorted(sync["N"].unique())
-    if not ns:
-        return
-    # accuracy vs messages
-    fig, axes = plt.subplots(1, len(ns), figsize=(4.5 * len(ns), 3.8), squeeze=False)
-    for ax, n in zip(axes[0], ns, strict=True):
-        for t in TOPOS:
-            g = sync[(sync.N == n) & (sync.topology == t)].dropna(subset=["test_acc"])
-            if g.empty:
-                continue
-            m = g.groupby("step")[["msgs_per_node", "test_acc"]].mean()
-            ax.plot(m["msgs_per_node"], m["test_acc"], marker=".", color=COLORS[t], label=t)
-        ax.set(xscale="log", title=f"N = {n}", xlabel="messages sent per node (cumulative)")
-        ax.grid(alpha=0.3)
-    axes[0][0].set_ylabel("test accuracy of the mean model")
-    axes[0][0].legend(fontsize=8)
-    fig.suptitle("E13: accuracy vs communication (sync D-PSGD)")
-    fig.tight_layout()
-    fig.savefig(FIGS / "e13_acc_vs_msgs.png", dpi=150)
-    plt.close(fig)
+def _order(df: pd.DataFrame) -> list[str]:
+    """Compressor names: by kind, then by decreasing compression ratio (increasing size)."""
+    d = df.groupby(["comp", "kind"])["ratio"].mean().reset_index()
+    d["k"] = d["kind"].map(KIND_ORDER.index)
+    return list(d.sort_values(["k", "ratio"]).comp)
 
-    # consensus distance
-    fig, axes = plt.subplots(1, len(ns), figsize=(4.5 * len(ns), 3.8), squeeze=False)
-    for ax, n in zip(axes[0], ns, strict=True):
-        for t in TOPOS:
-            g = sync[(sync.N == n) & (sync.topology == t)]
-            if g.empty:
-                continue
-            m = g.groupby("step")["consensus"].mean()
-            ax.plot(m.index, m.values.clip(min=1e-12), color=COLORS[t], label=t)
-        ax.set(yscale="log", title=f"N = {n}", xlabel="step")
-        ax.grid(alpha=0.3)
-    axes[0][0].set_ylabel(r"consensus distance $\frac{1}{n}\sum_i \|x_i-\bar{x}\|^2$")
-    axes[0][0].legend(fontsize=8)
-    fig.tight_layout()
-    fig.savefig(FIGS / "e13_consensus.png", dpi=150)
-    plt.close(fig)
 
-    # spectral gap vs convergence
+def fl_figures(df: pd.DataFrame, cur: pd.DataFrame) -> None:
+    base = df[df.comp == "none"]
+    target = TARGET_FRAC * float(base["final_acc"].mean()) if len(base) else np.nan
+
     rows = []
-    for (n, t, seed), g in sync.groupby(["N", "topology", "seed"]):
-        best = df[(df.N == n) & (df["mode"] == "sync")]["final_acc"].max()
-        e = g.dropna(subset=["test_acc"])
-        hit = e[e["test_acc"] >= TARGET_FRAC * best]
-        rows.append({"N": n, "topology": t, "seed": seed, "gap": float(g["spectral_gap"].iloc[0]),
-                     "steps_to_target": float(hit["step"].iloc[0]) if len(hit) else np.nan,
-                     "final_acc": float(e["test_acc"].iloc[-1]) if len(e) else np.nan})
-    conv = pd.DataFrame(rows).groupby(["N", "topology"]).mean(numeric_only=True).reset_index()
-    fig, axes = plt.subplots(1, 2, figsize=(10, 3.8))
-    for t in TOPOS:
-        g = conv[conv.topology == t]
-        if g.empty:
-            continue
-        for ax, col in zip(axes, ["steps_to_target", "final_acc"], strict=True):
-            ax.scatter(g["gap"], g[col], color=COLORS[t], label=t)
-            for _, r in g.iterrows():
-                ax.annotate(f"N={int(r.N)}", (r.gap, r[col]), fontsize=6, xytext=(3, 3), textcoords="offset points")
-    axes[0].set(xscale="log", xlabel="spectral gap 1 - |lambda_2(W)|",
-                ylabel=f"steps to {int(TARGET_FRAC * 100)}% of best final acc")
-    axes[1].set(xscale="log", xlabel="spectral gap 1 - |lambda_2(W)|", ylabel="final mean-model accuracy")
-    for ax in axes:
-        ax.grid(alpha=0.3)
-    axes[1].legend(fontsize=8)
-    fig.tight_layout()
-    fig.savefig(FIGS / "e13_gap_vs_conv.png", dpi=150)
-    plt.close(fig)
-
-    summary = df.groupby(["mode", "N", "topology"]).agg(
-        gap=("gap", "mean"), final_acc=("final_acc", "mean"), final_acc_std=("final_acc", "std"),
-        node_acc=("node_acc", "mean"), msgs_per_node=("msgs_per_node", "mean"), MB_per_node=("MB_per_node", "mean"),
-        final_consensus=("final_consensus", "mean"), seeds=("seed", "count")).reset_index()
-    summary = summary.merge(conv[["N", "topology", "steps_to_target"]], on=["N", "topology"], how="left")
-    summary.to_csv(FIGS / "e13_summary.csv", index=False)
-    print(summary.round(4).to_string(index=False))
-
-
-def churn_figures(df: pd.DataFrame) -> None:
-    if df.empty:
-        return
-    df = df.assign(churn=df.apply(lambda r: f"leave {r.leave_rate:g} / join {r.join_rate:g}", axis=1))
-    s = df.groupby(["topology", "churn", "detect_steps"]).agg(
-        final_acc=("final_acc", "mean"), final_acc_std=("final_acc", "std"), node_acc=("node_acc", "mean"),
-        final_consensus=("final_consensus", "mean"), seeds=("seed", "count")).reset_index()
-    s.to_csv(FIGS / "e13_churn.csv", index=False)
+    for comp in _order(df):
+        g = df[df.comp == comp]
+        reach = []
+        for _, c in cur[cur.comp == comp].groupby("seed"):
+            hit = c[c["test_acc"] >= target].sort_values("committed_round")
+            reach.append(float(hit["cum_up_MB"].iloc[0]) if len(hit) else np.nan)
+        rows.append({"comp": comp, "label": g["label"].iloc[0], "kind": g["kind"].iloc[0], "ef": bool(g["ef"].iloc[0]),
+                     "ratio": g["ratio"].mean(), "final_acc": g["final_acc"].mean(),
+                     "final_acc_std": g["final_acc"].std(),
+                     "best_acc": g["best_acc"].mean(), "uplink_MB": g["uplink_MB"].mean(),
+                     "uplink_MB_per_round": g["uplink_MB_per_round"].mean(),
+                     "MB_to_target": float(np.nanmean(reach)) if not np.all(np.isnan(reach)) else np.nan,
+                     "reached": int(np.sum(~np.isnan(reach))), "diverged": int(g["diverged"].sum()), "seeds": len(g)})
+    s = pd.DataFrame(rows)
+    s["target"] = target
+    s.to_csv(FIGS / f"{OUT}e13_summary.csv", index=False)
+    print(f"target accuracy {target:.4f} ({TARGET_FRAC:.0%} of the uncompressed final accuracy)")
     print(s.round(4).to_string(index=False))
-    levels = sorted(s["churn"].unique(), key=lambda c: float(c.split()[1]))
-    fig, ax = plt.subplots(figsize=(6.5, 3.8))
-    width = 0.8 / max(1, len(s.groupby(["topology", "detect_steps"])))
-    for k, ((t, d), g) in enumerate(s.groupby(["topology", "detect_steps"])):
-        g = g.set_index("churn").reindex(levels)
-        x = np.arange(len(levels)) + k * width
-        ax.bar(x, g["final_acc"], width, yerr=g["final_acc_std"], color=COLORS.get(t, "k"),
-               alpha=1.0 if d == 0 else 0.5, label=f"{t}, detect {d}")
-    ax.set_xticks(np.arange(len(levels)) + 0.4 - width / 2, levels, fontsize=8)
-    ax.set(ylabel="final mean-model accuracy", title="E13: D-PSGD under churn (N = 64)")
+
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4.2), sharey=True)
+    for ax, ef, title in zip(axes, [True, False], ["with error feedback", "without error feedback"], strict=True):
+        for comp in _order(df):
+            g = cur[cur.comp == comp]
+            if g["kind"].iloc[0] != "none" and bool(g["ef"].iloc[0]) != ef:
+                continue
+            m = g.groupby("committed_round")[["cum_up_MB", "test_acc"]].mean()
+            kind = g["kind"].iloc[0]
+            ax.plot(m["cum_up_MB"], m["test_acc"], color=KIND_COLOR[kind], lw=2 if kind == "none" else 1.3,
+                    alpha=1.0, label=g["label"].iloc[0],
+                    ls=["-", "--", ":", "-."][len([c for c in ax.lines if c.get_color() == KIND_COLOR[kind]]) % 4])
+        if target == target:
+            ax.axhline(target, color="grey", ls=":", lw=1)
+        ax.set(xscale="log", title=title, xlabel="cumulative uplink traffic, all clients (MB)")
+        ax.grid(alpha=0.3)
+        ax.legend(fontsize=7, ncol=2)
+    axes[0].set_ylabel(f"test accuracy ({'MNIST' if OUT else 'CIFAR-10'}, Dirichlet 0.5)")
+    fig.suptitle("E13: accuracy vs uplink bytes under update compression")
+    fig.tight_layout()
+    fig.savefig(FIGS / f"{OUT}e13_compression.png", dpi=150)
+    plt.close(fig)
+
+    fig, ax = plt.subplots(figsize=(6.5, 4.2))
+    for _, r in s.iterrows():
+        ax.errorbar(r["ratio"], r["final_acc"], yerr=0 if pd.isna(r["final_acc_std"]) else r["final_acc_std"],
+                    marker="o" if r["ef"] or r["kind"] == "none" else "x", color=KIND_COLOR[r["kind"]], capsize=2)
+        ax.annotate(r["comp"].replace("-noef", "").replace("-ef", " EF" if r["kind"] != "none" else ""),
+                    (r["ratio"], r["final_acc"]), fontsize=6, xytext=(3, 3), textcoords="offset points")
+    ax.set(xscale="log", xlabel="compression ratio (dense / compressed uplink bytes)", ylabel="final test accuracy",
+           title="E13: final accuracy vs compression (o: EF or none, x: no EF)")
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(FIGS / f"{OUT}e13_ratio.png", dpi=150)
+    plt.close(fig)
+
+
+def load_gossip() -> tuple[pd.DataFrame, pd.DataFrame]:
+    per_run, curves = [], []
+    for r in grid_runs("e13_cgossip"):
+        m = r.metrics()
+        ev = m.dropna(subset=["test_acc"])
+        if ev.empty:
+            continue
+        key = {"comp": "-".join(r.parts), "kind": r.cfg["compress"]["kind"], "label": label(r.cfg),
+               "gamma": gamma_of(r.cfg), "seed": r.seed}
+        curves.append(ev[["step", "test_acc", "consensus"]].assign(**key, MB=ev["bytes_per_node"] / 1e6))
+        per_run.append({**key, "final_acc": r.meta.get("final_test_acc", np.nan),
+                        "MB_per_node": r.meta.get("bytes_per_node", np.nan) / 1e6,
+                        "final_consensus": float(m["consensus"].iloc[-1]),
+                        "diverged": bool(r.meta.get("diverged", False))})
+    return pd.DataFrame(per_run), (pd.concat(curves, ignore_index=True) if curves else pd.DataFrame())
+
+
+def gossip_figures(df: pd.DataFrame, cur: pd.DataFrame) -> None:
+    base = df[df.comp == "none"]["MB_per_node"].mean()
+    s = df.groupby(["comp", "kind", "label", "gamma"]).agg(
+        final_acc=("final_acc", "mean"), final_acc_std=("final_acc", "std"), MB_per_node=("MB_per_node", "mean"),
+        final_consensus=("final_consensus", "mean"), diverged=("diverged", "sum"),
+        seeds=("seed", "count")).reset_index()
+    s["ratio"] = base / s["MB_per_node"]
+    s["k"] = s["kind"].map(KIND_ORDER.index)
+    s = s.sort_values(["k", "ratio"]).drop(columns="k")
+    s.to_csv(FIGS / "e13_cgossip_summary.csv", index=False)
+    print(s.round(4).to_string(index=False))
+    fig, ax = plt.subplots(figsize=(6.5, 4.2))
+    for comp, g in cur.groupby("comp"):
+        if "-g" in comp:  # gamma sweep extras go in the table only
+            continue
+        m = g.groupby("step")[["MB", "test_acc"]].mean()
+        kind = g["kind"].iloc[0]
+        ax.plot(m["MB"].clip(lower=1e-6), m["test_acc"], color=KIND_COLOR[kind], marker=".", ms=3,
+                lw=2 if kind == "none" else 1.2, label=g["label"].iloc[0])
+    ax.set(xscale="log", xlabel="cumulative MB sent per node", ylabel="test accuracy of the mean model",
+           title="E13: CHOCO-gossip, accuracy vs bytes (torus, N = 16)")
+    ax.grid(alpha=0.3)
     ax.legend(fontsize=7, ncol=2)
-    ax.grid(alpha=0.3, axis="y")
     fig.tight_layout()
-    fig.savefig(FIGS / "e13_churn.png", dpi=150)
+    fig.savefig(FIGS / "e13_cgossip_acc_vs_bytes.png", dpi=150)
     plt.close(fig)
 
 
-def swim_figures() -> None:
-    rows = []
-    for d, _cfg, _meta in runs("e13_swim"):
-        rows += [json.loads(x) for x in (d / "metrics.jsonl").read_text().splitlines() if x.strip()]
-    if not rows:
-        return
-    df = pd.DataFrame(rows)
-    keys = ["nodes", "loss", "churn_per_min", "suspect_ms"]
-    s = df.groupby(keys).agg(
-        first_suspect_s=("first_suspect_ms", lambda v: v.mean() / 1000),
-        detect_s=("first_dead_ms", lambda v: v.mean() / 1000), all_dead_s=("all_dead_ms", lambda v: v.mean() / 1000),
-        dissem_s=("dissem_ms", lambda v: v.mean() / 1000), join_spread_s=("join_spread_ms", lambda v: v.mean() / 1000),
-        undetected=("undetected", "sum"), crashes=("crashes_scored", "sum"),
-        fp_suspect=("fp_suspect", "mean"), fp_dead=("fp_dead", "mean"),
-        fp_dead_per_member_hour=("fp_dead_per_member_hour", "mean"),
-        msgs_per_member_s=("msgs_per_member_s", "mean"), seeds=("seed", "count")).reset_index()
-    s.to_csv(FIGS / "e13_swim_summary.csv", index=False)
-    print(s.round(3).to_string(index=False))
-
-    base = s[s.churn_per_min == s.churn_per_min.min()]
-    sus0 = base.suspect_ms.min()
-    fig, axes = plt.subplots(1, 2, figsize=(10, 3.8))
-    for n, g in base[base.suspect_ms == sus0].groupby("nodes"):
-        axes[0].plot(g["loss"], g["detect_s"], marker="o", label=f"N={n}")
-        axes[1].plot(g["loss"], g["dissem_s"], marker="o", label=f"N={n}")
-    axes[0].set(xlabel="message loss rate", ylabel="crash -> first DEAD (s)",
-                title=f"detection time (suspect {sus0 / 1000:g} s)")
-    axes[1].set(xlabel="message loss rate", ylabel="first DEAD -> all members know (s)",
-                title="dissemination of the confirmation")
-    for ax in axes:
-        ax.grid(alpha=0.3)
-        ax.legend(fontsize=8)
-    fig.tight_layout()
-    fig.savefig(FIGS / "e13_swim_detect.png", dpi=150)
-    plt.close(fig)
-
-    fig, axes = plt.subplots(1, 2, figsize=(10, 3.8))
-    nmax = base.nodes.max()
-    for sus, g in base[base.nodes == nmax].groupby("suspect_ms"):
-        axes[0].plot(g["loss"], g["fp_suspect"], marker="o", label=f"suspect {sus / 1000:g} s")
-        axes[1].plot(g["loss"], g["fp_dead_per_member_hour"], marker="o", label=f"suspect {sus / 1000:g} s")
-    axes[0].set(xlabel="message loss rate", ylabel="false SUSPECT per run (refuted)", title=f"N = {nmax}")
-    axes[1].set(xlabel="message loss rate", ylabel="false DEAD per member-hour", title=f"N = {nmax}")
-    for ax in axes:
-        ax.grid(alpha=0.3)
-        ax.legend(fontsize=8)
-    fig.tight_layout()
-    fig.savefig(FIGS / "e13_swim_fp.png", dpi=150)
-    plt.close(fig)
-
-
-def main() -> None:
+def main(argv: list[str] | None = None) -> None:
+    global OUT
+    a = parse_args(__doc__, argv)
     FIGS.mkdir(exist_ok=True)
+    if a.tag:
+        OUT = f"{a.tag}_"
+        df, cur = load_fl(f"{a.tag}_e13")
+        if df.empty:
+            raise SystemExit(f"no finished E13 runs ({a.tag}_e13_*)")
+        fl_figures(df, cur)
+        return
     found = False
-    df, cur = load_gossip("e13_topo")
+    df, cur = load_fl()
     if not df.empty:
         found = True
-        topo_figures(df, cur)
-    cdf, _ = load_gossip("e13_churn")
-    if not cdf.empty:
+        fl_figures(df, cur)
+    gdf, gcur = load_gossip()
+    if not gdf.empty:
         found = True
-        churn_figures(cdf)
-    if any(True for _ in runs("e13_swim")):
-        found = True
-        swim_figures()
+        gossip_figures(gdf, gcur)
     if not found:
-        raise SystemExit("no finished E13 runs (e13_topo_*, e13_churn_*, e13_swim*)")
+        raise SystemExit("no finished E13 compression runs (e13_compress_*, e13_cgossip_*)")
 
 
 if __name__ == "__main__":

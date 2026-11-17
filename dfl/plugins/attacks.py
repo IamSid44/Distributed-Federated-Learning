@@ -113,6 +113,27 @@ class AdaptiveBackdoor(Backdoor):
 NEEDS_BENIGN_STATS = {"alie", "adaptive"}
 
 
+def malicious_indices(cfg: dict, n_clients: int, seed: int) -> set[int]:
+    """Which clients attack: the explicit `clients` list, else round(fraction * N) picked from the
+    root seed exactly as the emulator picks them."""
+    if cfg.get("name", "none") in (None, "none"):
+        return set()
+    if cfg.get("clients") is not None:
+        return {int(i) for i in cfg["clients"]}
+    from dfl.common.seeds import rng
+
+    n_mal = int(round(float(cfg.get("fraction", 0.0)) * n_clients))
+    return {int(i) for i in rng(seed, "malicious").choice(n_clients, size=n_mal, replace=False)} if n_mal else set()
+
+
+def triggered_test_set(x_test: torch.Tensor, y_test: torch.Tensor, attack: Attack, trigger_value: float):
+    """Test images not already of the target class, with the trigger stamped on: the backdoor's
+    success rate is the fraction classified as the target."""
+    keep = y_test != attack.target
+    x = stamp_trigger(x_test[keep], attack.size, trigger_value)
+    return x, torch.full((len(x),), attack.target, dtype=y_test.dtype, device=y_test.device)
+
+
 def build_attack(cfg: dict, n_clients: int, n_malicious: int, num_classes: int) -> Attack | None:
     name = cfg.get("name", "none")
     p = dict(cfg.get("params") or {})

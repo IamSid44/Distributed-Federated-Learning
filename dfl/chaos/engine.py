@@ -4,12 +4,17 @@
 
 Time zero is the moment a leader is first seen. The engine polls GetStatus on every coordinator
 directly (dfl.chaos.control) to know the current leader, term and open round; `leader` and
-`follower` targets are resolved at the moment a fault fires. Faults are carried out by the node
-agents: kill/pause/resume/restart of processes, and rule layers on the chaos proxies of the
-affected links (one layer per fault, keyed by its id, so reverting one fault never disturbs
-another). A partition of a target isolates the target's node: links from other nodes to the
-node's processes and links from the node to other nodes' processes. With a single host there is
-no "other node", so only the links into the target processes are cut (recorded as `degraded`).
+`follower` targets are resolved at the moment a fault fires. at_phase triggers wait for the
+coordinators' `phase` events (round, point), which the node agents read from each node's
+coordinator_events.jsonl (agent op `events`); a later round counts as having passed the point.
+A `byzantine` event was compiled into the run config by the planner (dfl.chaos.scenario.
+compile_attack); when its round comes the engine only logs it, as a zero-length fault.
+Faults are carried out by the node agents: kill/pause/resume/restart of processes, and rule
+layers on the chaos proxies of the affected links (one layer per fault, keyed by its id, so
+reverting one fault never disturbs another). A partition of a target isolates the target's
+node: links from other nodes to the node's processes and links from the node to other nodes'
+processes. With a single host there is no "other node", so only the links into the target
+processes are cut (recorded as `degraded`).
 
 Every fault is logged (runs/<id>/chaos.jsonl) and emitted as a `chaos` event (dfl.obs.emit):
   {t, rel_s, fault_id, phase, action, target, selector, procs, nodes, for_s, event, index, k,
@@ -36,7 +41,7 @@ from pathlib import Path
 from typing import Any
 
 from dfl.chaos.control import Cluster
-from dfl.chaos.scenario import Event, Scenario, load, rand, round_firings, schedule
+from dfl.chaos.scenario import Event, Scenario, load, phase_due, rand, round_firings, schedule
 from dfl.deploy import plan_schema
 from dfl.obs import emit
 
@@ -61,6 +66,9 @@ class Engine:
         self.open: dict[str, dict] = {}            # fault_id -> start record of a fault not yet ended
         self._reverts: dict[str, asyncio.Task] = {}
         self._obs_at = 0.0
+        self.phases_seen: set[tuple[int, str]] = set()   # (round, point) of every `phase` event read
+        self.phase_round: int | None = None               # highest round of a `phase` event
+        self._phase_fired: set[int] = set()
 
     # -------------------------------------------------------------- logging
     def _log(self, rec: dict) -> dict:
@@ -177,7 +185,16 @@ class Engine:
                                "action": ev.action, "target": "", "selector": ev.target, "src": ev.src,
                                "dst": ev.dst, "for_s": ev.duration, "event": ev.label, "index": ev.index, "k": k,
                                "leader": leader, "term": lst["term"] if lst else None, "round": self.round}
+        if ev.at_phase is not None:
+            rec["at_phase"] = {"round": ev.at_phase[0], "phase": ev.at_phase[1]}
         try:
+            if ev.action == "byzantine":  # already in the config of every process: log it, nothing to inject
+                rec.update(target=",".join(f"client{i}" for i in ev.clients or []) or f"fraction {ev.fraction}",
+                           for_s=0.0, params={"attack": ev.attack, **ev.params},
+                           detail="compiled into the run config (attack.*); clients attack from this round")
+                self._log(rec)
+                self.open[fid] = rec
+                return self._end(fid) or rec
             if ev.action == "heal":
                 rec.update(target="all", for_s=0.0)
                 self._log(rec)
@@ -327,6 +344,29 @@ class Engine:
         self.round = r
         return round_firings(self.sc, prev, r)
 
+    async def _poll_phases(self) -> list[Event]:
+        """Read new coordinator `phase` events (through the agents); return the at_phase events now due."""
+        pending = [e for e in self.sc.events if e.at_phase is not None and e.index not in self._phase_fired]
+        if not pending:
+            return []
+        try:
+            recs = await self.cluster.coord_events()
+        except Exception:  # an agent that is down or too old to know `events`: rounds still advance it
+            recs = []
+        for r in recs:
+            if r.get("event") != "phase":
+                continue
+            try:
+                rid = int(r["round_id"])
+            except (KeyError, TypeError, ValueError):
+                continue
+            self.phases_seen.add((rid, str(r.get("point"))))
+            self.phase_round = rid if self.phase_round is None else max(self.phase_round, rid)
+        top = max((x for x in (self.phase_round, self.round) if x is not None), default=None)
+        due = [e for e in pending if phase_due(e, self.phases_seen, top)]
+        self._phase_fired.update(e.index for e in due)
+        return due
+
     async def run(self, stop: asyncio.Event | None = None, start_timeout: float = 900.0) -> list[dict]:
         stop = stop or asyncio.Event()
         c = self.cluster
@@ -368,6 +408,8 @@ class Engine:
                     next_poll = rel + self.poll_s
                     for f in await self._poll_round():
                         await self.fire(events[f.index], f.k)
+                    for ev in await self._poll_phases():
+                        await self.fire(ev, 0)
                 wait = self.poll_s
                 if timed:
                     wait = min(wait, max(0.0, timed[0].t - (time.monotonic() - self.t0)))

@@ -1,4 +1,4 @@
-"""Update compression (E13 part 2): operators, byte accounting, error feedback, FL emulation."""
+"""Update compression (E13): operators, byte accounting, error feedback, FL emulation."""
 
 from __future__ import annotations
 
@@ -87,6 +87,21 @@ def test_qsgd_more_bits_is_more_accurate():
     assert errs[0] > errs[1] > errs[2]
 
 
+def test_q8_is_unbiased_bytes_and_levels():
+    # ported from the deploy-mode branch's Compressor(kind=q8): max-abs scale, stochastic rounding, d + 4 bytes
+    x = torch.linspace(-1, 1, 50)
+    c = _mk("q8")
+    state = {"seed": 0}
+    outs = torch.stack([c(x, state)[0] for _ in range(3000)])
+    assert float((outs.mean(0) - x).abs().max()) < 0.01  # one step is 1/127; the bias is zero
+    lv = outs[0] * 127.0  # max|x| = 1: every coordinate is an integer level in -127..127
+    assert torch.allclose(lv, lv.round(), atol=1e-4) and lv.abs().max() <= 127
+    assert float((outs - x).abs().max()) <= 1 / 127 + 1e-6  # never more than one level away
+    assert c(torch.randn(10_000), {})[1] == 10_004 == c.wire_bytes(10_000)
+    assert torch.equal(c(x, {"seed": 3})[0], c(x, {"seed": 3})[0])
+    assert c(torch.zeros(5), {})[0].abs().sum() == 0  # all-zero input stays exact
+
+
 def test_sign_is_scaled_sign():
     v = torch.tensor([3.0, -1.0, 0.0, -2.0])
     out, nbytes = _mk("sign")(v, {})
@@ -104,6 +119,7 @@ def test_byte_counts_are_exact(d):
         q = _mk("qsgd", bits=bits)
         assert q(v, {})[1] == 4 * math.ceil(d / 512) + math.ceil(d * (bits + 1) / 8)
     assert _mk("sign")(v, {})[1] == 4 + math.ceil(d / 8)
+    assert _mk("q8")(v, {})[1] == d + 4
     assert topk.ratio(d) > 1
 
 
@@ -116,7 +132,7 @@ def test_topk_picks_bitmask_when_cheaper():
 
 
 @pytest.mark.parametrize("kind,kw", [("topk", {"k_frac": 0.05}), ("randk", {"k_frac": 0.2}), ("sign", {}),
-                                     ("qsgd", {"bits": 2})])
+                                     ("qsgd", {"bits": 2}), ("q8", {})])
 def test_error_feedback_transmits_everything_eventually(kind, kw):
     d, T = 300, 400
     c = _mk(kind, error_feedback=True, **kw)
@@ -154,7 +170,7 @@ def test_works_on_cuda_if_available():
     if not torch.cuda.is_available():
         pytest.skip("no cuda")
     v = _vec(1000).cuda()
-    for kind in ("topk", "randk", "qsgd", "sign"):
+    for kind in ("topk", "randk", "qsgd", "q8", "sign"):
         out, _ = _mk(kind)(v, {"seed": 0})
         assert out.device == v.device
 
@@ -251,3 +267,34 @@ def test_gossip_with_topk_sends_fewer_bytes(monkeypatch):
         g.run(rows.append)
         out[name] = rows[-1]["bytes_per_node"]
     assert out["topk"] < 0.15 * out["dense"]
+
+
+def test_init_model_path_sets_the_start_model(monkeypatch, tmp_path):
+    # init.model_path (emulation start model, shared with the coordinator and the demo); lives here for _fed
+    from dfl.common.serialize import vector_to_bytes
+
+    monkeypatch.setattr(sync, "load_dataset", _synthetic)
+    base = ["device=cpu", "clients.n=4", "split.kind=iid", "train.model=small_cnn", "round.min_participants=4"]
+    fresh = sync.Federation(load_config(None, base))
+    start = torch.randn(fresh.n_params, generator=torch.Generator().manual_seed(9))
+    p = tmp_path / "start.safetensors"
+    p.write_bytes(vector_to_bytes(start))
+    fed = sync.Federation(load_config(None, [*base, f"init.model_path={p.as_posix()}"]))
+    assert torch.equal(fed.global_model, start) and not torch.equal(fresh.global_model, start)
+    p.write_bytes(vector_to_bytes(start[:10]))
+    with pytest.raises(ValueError, match="init.model_path"):
+        sync.Federation(load_config(None, [*base, f"init.model_path={p.as_posix()}"]))
+
+
+def test_emulation_honours_attack_clients(monkeypatch):
+    # attack.clients picks the attackers explicitly (shared with the deployment via malicious_indices)
+    monkeypatch.setattr(sync, "load_dataset", _synthetic)
+    base = ["device=cpu", "clients.n=6", "split.kind=iid", "train.model=small_cnn", "round.min_participants=6",
+            "attack.name=sign_flip"]
+    fed = sync.Federation(load_config(None, [*base, "attack.clients=[1, 4]"]))
+    assert fed.malicious == {"c001", "c004"} and fed.attack is not None
+    from dfl.common.seeds import rng
+
+    fed = sync.Federation(load_config(None, [*base, "attack.fraction=0.5"]))
+    expect = {f"c{int(i):03d}" for i in rng(0, "malicious").choice(6, size=3, replace=False)}
+    assert fed.malicious == expect

@@ -1,5 +1,5 @@
 # Shared settings for the Topic 26 spec experiments (E1 to E4).
-# Swap dataset.name / train.model for the course-supplied pair once we have it.
+# Dataset and model are our choice: MNIST with the CNN of McMahan et al. (2017).
 dataset: {name: mnist}
 clients: {n: 5}
 rounds: 50

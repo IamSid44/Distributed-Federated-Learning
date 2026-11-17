@@ -39,6 +39,25 @@ def _fsync_write(path: Path, data: bytes) -> None:
     fsync_dir(path.parent)  # the rename itself must survive a crash
 
 
+def parse_log(data: bytes) -> tuple[list[Entry], int]:
+    """Complete entries in a log file's bytes, and where they end. Never writes anything."""
+    out, off = [], 0
+    while off + _REC.size <= len(data):
+        term, n = _REC.unpack_from(data, off)
+        if off + _REC.size + n > len(data):
+            break
+        out.append(Entry(term, data[off + _REC.size : off + _REC.size + n]))
+        off += _REC.size + n
+    return out, off
+
+
+def read_log_readonly(root: str | Path) -> list[Entry]:
+    """A replica's log as it stands, for checkers and dashboards that look at running replicas
+    (opening FileStorage would repair a torn tail, i.e. truncate an entry still being written)."""
+    f = Path(root) / "raft_log.bin"
+    return parse_log(f.read_bytes())[0] if f.exists() else []
+
+
 class FileStorage(Storage):
     def __init__(self, root: str | Path):
         super().__init__()
@@ -58,17 +77,10 @@ class FileStorage(Storage):
             fsync_dir(self.root)  # a freshly created log file's directory entry
 
     def _read_log(self) -> list[Entry]:
-        data = self._logf.read_bytes()
-        out, off = [], 0
-        while off + _REC.size <= len(data):
-            term, n = _REC.unpack_from(data, off)
-            if off + _REC.size + n > len(data):
-                break  # torn tail from a crash mid-append: that entry was never acknowledged
-            out.append(Entry(term, data[off + _REC.size : off + _REC.size + n]))
-            off += _REC.size + n
-        if off < len(data):
+        out, off = parse_log(self._logf.read_bytes())
+        if off < self._logf.stat().st_size:
             with self._logf.open("r+b") as f:
-                f.truncate(off)
+                f.truncate(off)  # torn tail from a crash mid-append: that entry was never acknowledged
         return out
 
     def set_term_vote(self, term: int, voted_for: str | None) -> None:

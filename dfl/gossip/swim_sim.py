@@ -1,8 +1,8 @@
-"""Discrete-event simulator for dfl.gossip.swim (E13 membership): detection time, false positives
+"""Discrete-event simulator for dfl.gossip.swim (E14 membership): detection time, false positives
 and dissemination time against message loss and churn.
 
     python -m dfl.gossip.swim_sim --nodes 32 --loss 0 0.05 0.1 0.2 --churn 0 2 --seeds 5 \
-        --duration-s 180 [--config experiments/e13/churn.yaml] [--workers 8] [--name e13_swim]
+        --duration-s 180 [--config experiments/e14/churn.yaml] [--workers 8] [--name e14_swim]
 
 Each seed builds a statically bootstrapped group on a simulated clock. Every message is lost with
 probability `loss` and otherwise delayed uniformly in `delay_ms`. Faults:
@@ -292,7 +292,7 @@ def main(argv: list[str] | None = None) -> list[dict]:
     if not a.no_log:
         from dfl.runs import Run
 
-        cfg = {"name": a.name or sim.get("name") or "e13_swim", "seed": a.first, "kind": "swim_sim",
+        cfg = {"name": a.name or sim.get("name") or "e14_swim", "seed": a.first, "kind": "swim_sim",
                "swim": asdict(swim), "swim_sim": {"nodes": nodes, "loss": losses, "churn_per_min": churns,
                                                    "seeds": seeds, "suspect_s": suspects, "duration_ms": duration_ms,
                                                    "crash_at_ms": list(base.crash_at_ms),

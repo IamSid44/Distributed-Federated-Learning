@@ -24,6 +24,12 @@ API for the dashboard (WP13b):
   A diff is {"type": "diff", "seq", "ts", "event", "set": {section: {key: value}},
   "append": {"accuracy": [...]}}: for each section in "set", state[section][key] = value
   ("cluster" is replaced as a whole); for each list in "append", extend it.
+
+Attacks: given the run config (LiveState(cfg=...) or configure(cfg); a replay reads the run's
+config.yaml), cluster["attack"] is {name, start_round, malicious: [client ids]} (the attackers
+dfl.plugins.attacks.malicious_indices picks, the same set the deployed clients use), every client
+node of that set carries "malicious": true, and each accuracy point and round carries the metrics
+row's backdoor attack success rate `asr` (None when the run has no backdoor).
 """
 
 from __future__ import annotations
@@ -279,7 +285,7 @@ def load_run(run_dir: str | Path, state_dir: str | Path | None = None) -> tuple[
 class LiveState:
     """What the dashboard shows. `apply(ev)` returns the diff that event caused."""
 
-    def __init__(self, checks: LiveChecks | None = None, clock: str = "wall"):
+    def __init__(self, checks: LiveChecks | None = None, clock: str = "wall", cfg: dict | None = None):
         self.checks = checks or LiveChecks()
         self.clock = clock               # "wall": now = time.time(); "event": now = latest event ts
         self.seq = 0
@@ -295,6 +301,27 @@ class LiveState:
         self.recent: deque[dict] = deque(maxlen=RECENT)
         self._checks_last: dict[str, tuple] = {}
         self._faults_last: dict[str, tuple] = {}
+        self.attack: dict | None = None
+        self.malicious: set[str] = set()
+        if cfg:
+            self.configure(cfg)
+
+    def configure(self, cfg: dict) -> None:
+        """Take the attacker set from the run config (no-op without an attack)."""
+        ac = (cfg or {}).get("attack") or {}
+        if not ac or ac.get("name", "none") == "none":
+            return
+        from dfl.data.split import client_id
+        from dfl.plugins.attacks import malicious_indices
+
+        n = int(cfg["clients"]["n"])
+        idx = sorted(malicious_indices(ac, n, int(cfg.get("seed", 0))))
+        self.attack = {"name": ac["name"], "start_round": int(ac.get("start_round") or 0),
+                       "malicious": [client_id(i) for i in idx]}
+        self.malicious = {client_id(i) for i in idx} | {f"client{i}" for i in idx}
+        for name, n in self.nodes.items():
+            if name in self.malicious:
+                n["malicious"] = True
 
     # -------------------------------------------------- helpers
     def now(self) -> float:
@@ -311,6 +338,8 @@ class LiveState:
             n = self.nodes[name] = {"node": name, "kind": None, "role": None, "term": None, "leader": None,
                                     "applied_index": 0, "alive": None, "reachable": None, "last_seen": ts,
                                     "events": 0, "status": None, "round_id": None, "dropped": 0}
+            if name in self.malicious:
+                n["malicious"] = True
         return n
 
     def _round(self, rid: int) -> dict:
@@ -319,6 +348,7 @@ class LiveState:
             r = self.rounds[rid] = {"round_id": rid, "phase": None, "timeline": [], "secagg": None,
                                     "deadline_ms": None, "accepted": [], "submits": {}, "outcome": None,
                                     "model_hash": None, "inputs": None, "test_acc": None, "test_loss": None,
+                                    "asr": None,
                                     "duration_s": None, "abort_reason": None, "opened_ts": None,
                                     "closed_ts": None}
         return r
@@ -410,7 +440,7 @@ class LiveState:
         elif s == "metrics" and rid is not None:
             r = self._round(rid)
             outcome = ev.get("outcome")
-            for k in ("test_acc", "test_loss", "abort_reason"):
+            for k in ("test_acc", "test_loss", "abort_reason", "asr"):
                 if ev.get(k) is not None:
                     r[k] = ev[k]
             if ev.get("contributing") is not None:
@@ -421,7 +451,8 @@ class LiveState:
                     r["duration_s"] = float(ev["round_time_s"])
                     self.round_durations.append((rid, r["duration_s"]))
             if ev.get("test_acc") is not None:
-                pt = {"round_id": rid, "ts": ts, "test_acc": ev["test_acc"], "test_loss": ev.get("test_loss")}
+                pt = {"round_id": rid, "ts": ts, "test_acc": ev["test_acc"], "test_loss": ev.get("test_loss"),
+                      "asr": ev.get("asr")}
                 self.accuracy.append(pt)
                 append.append(pt)
             dirty_rounds.add(rid)
@@ -460,7 +491,7 @@ class LiveState:
                 "elections": lv.elections, "submit_status": dict(self.submit_status),
                 "events": sum(self.stream_counts.values()), "streams": dict(self.stream_counts),
                 "dropped": sum(self.checks.drops.values()), "bad_lines": self.bad_lines,
-                "faults_active": [f.id for f in lv.active_faults(now)]}
+                "faults_active": [f.id for f in lv.active_faults(now)], "attack": self.attack}
 
     def faults(self) -> dict[str, dict]:
         now = self.now()
@@ -594,8 +625,11 @@ class Collector:
                      speed: float | None = None) -> int:
         """Feed a run directory's events in timestamp order. speed None: as fast as possible;
         else sleep (gap / speed) between events, at most 2 s per gap."""
-        events, _ = load_run(run_dir, state_dir)
+        events, cfg = load_run(run_dir, state_dir)
         self.state.run_id = self.state.run_id or Path(run_dir).name
+        if self.state.attack is None and cfg:
+            with contextlib.suppress(Exception):  # an old or partial config: no attacker overlay
+                self.state.configure(cfg)
         prev = None
         for i, ev in enumerate(events):
             if speed and prev is not None and ev["ts"] > prev:
@@ -693,6 +727,23 @@ def _parse_hostport(s: str) -> tuple[str, int]:
     return host or "0.0.0.0", int(port)
 
 
+def run_config(a, plan: dict | None = None) -> dict | None:
+    """The run's config for the live checkers and the attacker overlay: --config with --override
+    key=value (the run's own overrides, e.g. the attack a chaos scenario compiled in), else the
+    plan's config and overrides, else a replayed run's config.yaml."""
+    from dfl.config import load_config
+
+    if a.config:
+        return load_config(a.config, list(getattr(a, "override", None) or []))
+    meta = (plan or {}).get("meta") or {}
+    if meta.get("config"):
+        with contextlib.suppress(Exception):  # the plan's config path may not exist on this machine
+            return load_config(meta["config"], list(meta.get("overrides") or []))
+    if getattr(a, "replay", None) and (Path(a.replay) / "config.yaml").exists():
+        return yaml.safe_load((Path(a.replay) / "config.yaml").read_text())
+    return None
+
+
 def _checks_from_args(a, cfg: dict | None) -> LiveChecks:
     limits = Limits.parse(a.limit)
     if cfg:
@@ -708,14 +759,10 @@ def _checks_from_args(a, cfg: dict | None) -> LiveChecks:
 
 async def _amain(a) -> None:
     cfg = None
-    if a.config:
-        from dfl.config import load_config
-
-        cfg = load_config(a.config, [])
-    elif a.replay and (Path(a.replay) / "config.yaml").exists():
-        cfg = yaml.safe_load((Path(a.replay) / "config.yaml").read_text())
     plan = json.loads(Path(a.plan).read_text()) if a.plan else None
-    state = LiveState(_checks_from_args(a, cfg), clock="wall" if a.listen or (plan and not a.replay) else "event")
+    cfg = run_config(a, plan)
+    state = LiveState(_checks_from_args(a, cfg), clock="wall" if a.listen or (plan and not a.replay) else "event",
+                      cfg=cfg)
     a.state = state  # main() reports from it even after Ctrl-C
     metrics = None
     if a.prom:
@@ -783,7 +830,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--replay", help="run directory to replay")
     ap.add_argument("--state-dir", help="replay: the run's state dir (default: <run>/state or config's)")
     ap.add_argument("--speed", type=float, default=None, help="replay speed-up (default: as fast as possible)")
-    ap.add_argument("--config", help="run config (K, SecAgg, replicas) for live mode")
+    ap.add_argument("--config", help="run config (K, SecAgg, replicas, attack) for live mode")
+    ap.add_argument("--override", action="append", default=[], help="key=value applied to --config (repeatable)")
     ap.add_argument("--k", type=int, default=None, help="override K (round.min_participants)")
     ap.add_argument("--replicas", type=int, default=None)
     ap.add_argument("--skew-ms", type=float, default=1.0, help="L-C5 clock-skew tolerance")

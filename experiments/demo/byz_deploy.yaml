@@ -1,0 +1,16 @@
+# Live-demo act 4, deployed (scripts/demo/demo.py act4 --deployed): the Byzantine act as real client
+# processes over gRPC with 3 Raft replicas. Label-skewed split; the attack is NOT set here: the chaos
+# scenario experiments/chaos/demo_byzantine.yaml switches it on (its `byzantine` event compiles into
+# attack.* for every process, from its round on). demo.py runs it twice: FedAvg, then
+# aggregation.aggregator=median with secagg.enabled=true secagg.group_size=2 (median across groups).
+# The coordinator logs the backdoor success rate (asr) per round; the dashboard plots it.
+# Starts from the prepared checkpoint (demo.py prepare -> init.model_path), so clean accuracy is
+# already high when the attack begins.
+base: plain.yaml
+name: demo_byz_deploy
+rounds: 8
+clients: {n: 10}
+split: {kind: dirichlet, alpha: 0.5}
+round:
+  min_participants: 5
+  deadline: {policy: fixed, fixed_s: 30.0}

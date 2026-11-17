@@ -1,0 +1,24 @@
+# E10, deployed-FedLoRA path: can we federate an LLM cheaply through the real control plane?
+# Qwen2.5-0.5B-Instruct, 6 clients, one streamed text domain each (dfl.fedlora.textdomains).
+# All LoRA settings live under fedlora.deploy.* (the fedlora.* keys belong to the Dolly sweep).
+#   python -m dfl.fedlora.run_flat --config experiments/e10/deploy_base.yaml fedlora.deploy.method=ffa
+name: e10flat
+seed: 0
+rounds: 20
+clients: {n: 6}
+round: {min_participants: 6}
+fedlora:
+  deploy:
+    model: Qwen/Qwen2.5-0.5B-Instruct
+    domains: [math, code, medical, encyclopedia, dialogue, news]
+    seq_len: 256
+    n_train: 640
+    n_test: 64
+    method: ffa          # naive | ffa | flora | full | local  (deployment: naive | ffa)
+    r: 8
+    alpha: 16            # scale alpha / r = 2
+    lr: 5.0e-4           # AdamW on the adapter
+    full_lr: 1.0e-3      # plain SGD for the full fine-tune (no optimizer state: it has to fit in 8 GB)
+    local_steps: 10
+    batch_size: 4
+    eval_every: 5

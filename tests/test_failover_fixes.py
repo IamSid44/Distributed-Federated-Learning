@@ -81,6 +81,9 @@ def make_coord(rlog, overrides=(), failpoints=()):
     c.submit_counts, c.failpoints = {}, set(failpoints)
     c.t_start, c.cum_bytes, c.attempts = time.monotonic(), 0, 0
     c.ready_term = rlog.term
+    c.lead_started = time.monotonic()
+    c.async_mode, c.buffer = bool(cfg["async"]["enabled"]), int(cfg["async"]["buffer"])
+    c.x_test = c.y_test = c.asr_set = None
     return c
 
 
@@ -308,7 +311,7 @@ def test_failpoint_fires_exactly_once_across_restart(tmp_path, monkeypatch):
         assert RoundStateMachine.restore(again.sm.snapshot()).fired == again.sm.fired
         c2 = make_coord(again, failpoints=[(1, "collecting")])
         await c2._failpoint(1, "collecting")  # returns: already fired
-        assert c2.events.events() == []
+        assert c2.events.events() == ["phase"]  # the phase is announced, nothing fires
         # A second ChaosMark for the same point is a rejected no-op.
         with pytest.raises(CommandRejected):
             await again.propose(pb.RoundCommand(chaos=pb.ChaosMark(round_id=1, point="collecting")))

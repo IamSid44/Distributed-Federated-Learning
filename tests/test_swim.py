@@ -1,4 +1,4 @@
-"""SWIM membership: the pure state machine and the discrete-event simulator (E13)."""
+"""SWIM membership: the pure state machine and the discrete-event simulator (E14)."""
 
 import math
 import random

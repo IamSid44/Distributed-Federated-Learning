@@ -71,6 +71,7 @@ def make_node(tmp_path, stub, trainer=None) -> ClientNode:
     n.events_path = tmp_path / f"{CID}.jsonl"
     n.highest_term = 0
     n.abandon_stale = False
+    n.attack, n.attack_start, n.async_mode = None, 0, False
     n._init_round_state()
     n.stub = stub
     return n

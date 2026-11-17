@@ -8,11 +8,15 @@
 #   configs      dfl.emulation.run --config <c> seed=S  single-config emulation runs, one per config x seed
 #   centralized  dfl.baselines.centralized              centralized baseline, one per seed
 #   fedlora      dfl.fedlora.run --grid <g> --index i   E10 federated LoRA (SLURM array, one entry per task)
-#                or --config <c>                        a single run (smoke)
-#   deploy       dfl.deploy.experiments e0|e5           real processes over gRPC on one machine
+#                or --config <c>                        a single run (smoke); `runner: flat` uses
+#                                                       dfl.fedlora.run_flat (deployable flat adapters)
+#   fedlora_deploy  dfl.deploy.local --config <c>, then dfl.fedlora.run_flat --config <c>: a deployed
+#                FedLoRA run and its emulated twin (E10_MODE=deploy scripts/slurm/e10_gpu.sbatch on SLURM)
+#   deploy       dfl.deploy.experiments e0|e5|e11       real processes over gRPC on one machine
 #   deploy_chaos dfl.deploy.local / deploy.sbatch       one deployment per chaos scenario
 #   secagg_bench dfl.secagg.bench                       SecAgg / SecAgg+ / plain cost benchmark (E7)
 #   inversion    dfl.privacy.inversion seed=S           gradient inversion (E9)
+#   shadow       dfl.privacy.shadow --prefix <p>        shadow-model MIA on the finished runs <p>_* (E9)
 #   swim_sim     dfl.gossip.swim_sim --config <c>       SWIM discrete-event simulator
 #   raft_sim     dfl.raft.sim --seeds N                 Raft randomized simulation
 # `hardware: gpu|cpu` only picks the SLURM flags (gpu adds --gres=gpu:1; shards default 2 for gpu, 8 for cpu).
@@ -151,13 +155,22 @@ experiments:
         steps:
           - {kind: grid, grid: experiments/e9/grid.yaml}
           - {kind: inversion}
+          - {kind: shadow, prefix: e9}          # after the grid: attacks every final model
         analysis: [{script: analysis/e9.py}]
-      cifar: {hardware: gpu, steps: [{kind: grid, grid: experiments/e9/cifar_grid.yaml}],
-              analysis: [{script: analysis/e9.py, args: [--tag, cifar]}]}
+      cifar:
+        hardware: gpu
+        steps:
+          - {kind: grid, grid: experiments/e9/cifar_grid.yaml}
+          - {kind: shadow, prefix: cifar_e9, args: [--lr, "0.05"]}
+        analysis: [{script: analysis/e9.py, args: [--tag, cifar]}]
       inversion: {hardware: gpu, steps: [{kind: inversion}], analysis: [{script: analysis/e9.py}]}
+      shadow:       # only the shadow-model attack, on an already finished MNIST grid
+        hardware: gpu
+        steps: [{kind: shadow, prefix: e9}]
+        analysis: [{script: analysis/e9.py}]
 
   E10:
-    title: Federated LoRA fine-tuning (Qwen2.5 on Dolly-15k)
+    title: Federated LoRA fine-tuning (Qwen2.5; Dolly-15k sweep, deployed flat adapters on text domains)
     variants:
       smoke: {hardware: gpu, steps: [{kind: fedlora, config: experiments/e10/smoke.yaml}], analysis: []}
       sweep_0.5b:
@@ -169,12 +182,28 @@ experiments:
         hardware: gpu
         steps: [{kind: fedlora, grid: experiments/e10/headline_1.5b.yaml}]
         analysis: [{script: analysis/e10.py, args: [--prefix, e10h]}]
+      flat:         # deployable flat adapters on 6 text domains: naive / FFA / FLoRA / full / local, ranks
+        hardware: gpu
+        steps: [{kind: fedlora, runner: flat, grid: experiments/e10/flat_grid.yaml}]
+        analysis: [{script: analysis/e10.py, args: [flat]}]
+      deploy:       # 3 Raft coordinators + blob nodes + 4 LoRA clients on one GPU node, then the emulated twin
+        hardware: gpu
+        steps: [{kind: fedlora_deploy, config: experiments/e10/deploy.yaml}]
+        analysis: [{script: analysis/e10.py, args: [deployed, --name, e10dep]}]
+      deploy_smoke: # the same path with a tiny random model and synthetic domains (CPU, minutes)
+        hardware: cpu
+        steps: [{kind: fedlora_deploy, config: experiments/e10/deploy_smoke.yaml, timeout: 1800}]
+        analysis: []
 
   E11:
     title: Asynchronous FedBuff vs synchronous FedAvg under stragglers, dropout and crashes
     variants:
       default: {default: true, hardware: cpu, steps: [{kind: grid, grid: experiments/e11/grid.yaml}],
                 analysis: [{script: analysis/e11.py}]}
+      deploy:       # real processes through Raft: 10 clients (4 stragglers), sync vs async, wall clock
+        hardware: cpu
+        steps: [{kind: deploy, driver: e11}]
+        analysis: [{script: analysis/e11.py}]
 
   E12:
     title: Exact vs approximate unlearning (rollback, FedEraser, retrain)
@@ -183,29 +212,44 @@ experiments:
                 analysis: [{script: analysis/e12.py}]}
 
   E13:
-    title: Gossip learning (D-PSGD), SWIM membership and update compression
+    title: Update compression (top-k, rand-k, QSGD, 8-bit, sign; FL uplink and CHOCO-gossip)
+    variants:
+      cifar:        # FL uplink, CIFAR-10, N = 100, cohort 20
+        default: true
+        hardware: gpu
+        steps: [{kind: grid, grid: experiments/e13/compress.yaml}]
+        analysis: [{script: analysis/e13.py}]
+      gossip:       # the same compressors on the CHOCO-gossip exchange (torus, N = 16)
+        hardware: gpu
+        steps: [{kind: gossip, grid: experiments/e13/compress_gossip.yaml}]
+        analysis: [{script: analysis/e13.py}]
+      mnist:        # McMahan CNN, N = 10, K = 5, 30 rounds: the 8-method table
+        hardware: cpu
+        steps: [{kind: grid, grid: experiments/e13/mnist_grid.yaml}]
+        analysis: [{script: analysis/e13.py, args: [--tag, mnist]}]
+
+  E14:
+    title: Gossip learning (D-PSGD / AD-PSGD) and SWIM membership under churn and crashes
     variants:
       topo:
         default: true
         hardware: gpu
-        steps: [{kind: gossip, grid: experiments/e13/topo.yaml}]
-        analysis: [{script: analysis/e13.py}]
+        steps: [{kind: gossip, grid: experiments/e14/topo.yaml}]
+        analysis: [{script: analysis/e14.py}]
       churn:
         hardware: gpu
         steps:
-          - {kind: gossip, grid: experiments/e13/churn.yaml}
-          - {kind: swim_sim, config: experiments/e13/churn.yaml, workers: 8, hardware: cpu}
-        analysis: [{script: analysis/e13.py}]
+          - {kind: gossip, grid: experiments/e14/churn.yaml}
+          - {kind: swim_sim, config: experiments/e14/churn.yaml, workers: 8, hardware: cpu}
+        analysis: [{script: analysis/e14.py}]
       swim:
         hardware: cpu
-        steps: [{kind: swim_sim, config: experiments/e13/churn.yaml, workers: 8}]
-        analysis: [{script: analysis/e13.py}]
-      compress:     # FL uplink compression (dfl.grid) and CHOCO-gossip compression
-        hardware: gpu
-        steps:
-          - {kind: grid, grid: experiments/e13/compress.yaml}
-          - {kind: gossip, grid: experiments/e13/compress_gossip.yaml}
-        analysis: [{script: analysis/e13_compress.py}]
+        steps: [{kind: swim_sim, config: experiments/e14/churn.yaml, workers: 8}]
+        analysis: [{script: analysis/e14.py}]
+      crash:        # 3 of 16 nodes crash: detection delay x stale-model mixing vs timeout
+        hardware: cpu
+        steps: [{kind: gossip, grid: experiments/e14/crash.yaml}]
+        analysis: [{script: analysis/e14.py}]
 
   RAFT:
     title: Raft randomized simulation (safety invariants over many seeds)

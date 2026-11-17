@@ -1,0 +1,28 @@
+# E10, deployed-FedLoRA path in one process (dfl.fedlora.run_flat): naive LoRA vs FFA-LoRA vs FLoRA
+# vs full fine-tune (and local-only), rank 4 / 8 / 16, on 6 streamed text domains. Complements the
+# Dolly sweep (sweep_0.5b.yaml, dfl.fedlora.run): this grid's adapters are the deployable kind.
+#   python -m dfl.fedlora.run_flat --grid experiments/e10/flat_grid.yaml --list
+#   python -m dfl.fedlora.run_flat --grid experiments/e10/flat_grid.yaml            # all, a fresh process each
+#   sbatch --array=0-17 scripts/slurm/e10_gpu.sbatch experiments/e10/flat_grid.yaml  # one entry per task
+#   python analysis/e10.py flat
+base: deploy_base.yaml
+name: e10flat
+seeds: [0, 1]
+axes:
+  method:
+    naive: {fedlora.deploy.method: naive}
+    ffa: {fedlora.deploy.method: ffa}
+    flora: {fedlora.deploy.method: flora}
+    full: {fedlora.deploy.method: full}
+    local: {fedlora.deploy.method: local}
+  rank:
+    r8: {fedlora.deploy.r: 8, fedlora.deploy.alpha: 16}
+extra_axes:
+  rank:
+    r4: {fedlora.deploy.r: 4, fedlora.deploy.alpha: 8}
+    r16: {fedlora.deploy.r: 16, fedlora.deploy.alpha: 32}
+extra:
+  - {method: naive, rank: r4}
+  - {method: naive, rank: r16}
+  - {method: ffa, rank: r4}
+  - {method: ffa, rank: r16}

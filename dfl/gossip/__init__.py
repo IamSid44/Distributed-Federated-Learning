@@ -1,1 +1,1 @@
-"""Coordinator-free learning (E13): gossip topologies, D-PSGD, and SWIM membership."""
+"""Coordinator-free learning (E14): gossip topologies, D-PSGD, and SWIM membership."""

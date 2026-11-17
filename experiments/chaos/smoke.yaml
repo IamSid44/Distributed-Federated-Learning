@@ -1,0 +1,21 @@
+# A short scenario that exercises every kind of fault once (about 3 minutes):
+#   python -m dfl.deploy.local --config experiments/e5/base.yaml --replicas 3 --hosts 3 \
+#       --scenario experiments/chaos/smoke.yaml name=chaos_smoke rounds=8 deploy.client_device=cpu
+name: smoke
+seed: 8
+failpoints:
+  - {round: 2, point: after_aggregated}     # exact leader exit mid-round
+timeline:
+  - at_phase: {round: 1, phase: after_open}
+    action: netem
+    src: proc:client4
+    params: {delay_ms: 1500, jitter_ms: 200}
+  - at_phase: {round: 3, phase: collecting}
+    action: partition
+    target: leader
+  - at_round: 5
+    action: heal
+  - at_round: 6
+    action: kill
+    target: proc:client1
+    restart_after: never

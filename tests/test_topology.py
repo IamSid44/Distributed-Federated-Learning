@@ -1,4 +1,4 @@
-"""Gossip topologies: degrees, Metropolis mixing and spectral gap (E13)."""
+"""Gossip topologies: degrees, Metropolis mixing and spectral gap (E14)."""
 
 import numpy as np
 import pytest
@@ -54,6 +54,18 @@ def test_spectral_gap_ordering(n):
     assert gap["complete"] > gap["exponential"] > gap["ring"] > 0
     assert gap["torus"] > gap["ring"] and gap["regular"] > gap["ring"]
     assert gap["complete"] == pytest.approx(1.0)
+
+
+def test_metropolis_weights_and_known_gaps():
+    # ported from the deploy-mode branch's dfl.gossip.graphs tests: exact weights, ring < torus < complete
+    w = T.mixing(T.build("ring", 16))
+    assert w[0, 1] == pytest.approx(1 / 3) and w[0, 0] == pytest.approx(1 / 3) and w[0, 2] == 0.0
+    w = T.mixing(T.build("torus", 16))
+    assert w[0, 1] == pytest.approx(1 / 5) and w[0, 0] == pytest.approx(1 / 5)
+    gaps = [T.spectral_gap(T.mixing(T.build(k, 16, degree=4, seed=0))) for k in ("ring", "torus", "complete")]
+    assert gaps[0] < gaps[1] < gaps[2]
+    # ring of n with weights 1/3: lambda_2 = 1/3 + 2/3 cos(2 pi / n)
+    assert gaps[0] == pytest.approx(1 - (1 / 3 + 2 / 3 * np.cos(2 * np.pi / 16)))
 
 
 def test_spectral_gap_of_disconnected_alive_subgraph_is_zero():

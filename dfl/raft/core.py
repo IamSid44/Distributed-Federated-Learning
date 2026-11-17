@@ -101,6 +101,11 @@ class RaftConfig:
     election_timeout_ms: tuple[int, int] = (150, 300)
     heartbeat_ms: int = 50
     max_batch: int = 64
+    # CheckQuorum: a leader that has not heard from a majority within an election timeout steps
+    # down, so a partitioned leader stops serving clients it can no longer commit for. Paired with
+    # the section 6 rule (ignore RequestVote while a leader is known to be alive), which stops a
+    # node rejoining after a partition from deposing a healthy leader with its inflated term.
+    check_quorum: bool = True
 
 
 @dataclass
@@ -123,6 +128,9 @@ class RaftCore:
         self.match_index: dict[str, int] = {}
         self.election_deadline = 0
         self.heartbeat_due = 0
+        self.last_leader_contact = -(10**12)  # when this follower last heard a current leader
+        self.peer_contact: dict[str, int] = {}  # leader: last AppendReply from each peer
+        self.quorum_check_due = 0
         self._out: list[tuple[str, Message]] = []
         self._started = False
 
@@ -170,6 +178,17 @@ class RaftCore:
             self._reset_election_timer(now)
             return
         if self.role == Role.LEADER:
+            if self.cfg.check_quorum and now >= self.quorum_check_due:
+                window = self.cfg.election_timeout_ms[1]
+                heard = 1 + sum(now - t < window for t in self.peer_contact.values())
+                if heard < self.quorum():
+                    self.role = Role.FOLLOWER  # same term: stepping down never needs a new one
+                    self.noop_index = 0  # bypasses _become_follower, so reset leadership state here
+                    self.votes = set()
+                    self.leader_id = None
+                    self._reset_election_timer(now)
+                    return
+                self.quorum_check_due = now + window
             if now >= self.heartbeat_due:
                 self._broadcast_append(now)
         elif now >= self.election_deadline:
@@ -209,6 +228,8 @@ class RaftCore:
         self.leader_id = self.node_id
         self.next_index = {p: self.last_index + 1 for p in self.peers}
         self.match_index = {p: 0 for p in self.peers}
+        self.peer_contact = {p: now for p in self.peers}
+        self.quorum_check_due = now + self.cfg.election_timeout_ms[1]
         # A no-op in the new term lets entries from earlier terms commit (section 5.4.2).
         self.storage.truncate_and_append(self.last_index + 1, [Entry(self.term, b"")])
         self.noop_index = self.last_index
@@ -263,6 +284,7 @@ class RaftCore:
         if self.role != Role.FOLLOWER:
             self._become_follower(m.term, now)
         self.leader_id = m.leader
+        self.last_leader_contact = now
         self._reset_election_timer(now)
 
         if m.prev_index > self.last_index:
@@ -297,6 +319,7 @@ class RaftCore:
     def _on_append_reply(self, now: int, src: str, m: AppendReply) -> None:
         if self.role != Role.LEADER or m.term != self.term:
             return
+        self.peer_contact[src] = now
         if m.success:
             if m.match_index > self.match_index[src]:
                 self.match_index[src] = m.match_index
@@ -332,6 +355,10 @@ class RaftCore:
     def receive(self, now: int, src: str, m: Message) -> None:
         if not self._started:
             self.tick(now)
+        if isinstance(m, RequestVote) and m.term > self.term and self.cfg.check_quorum and (
+                self.role == Role.LEADER
+                or now - self.last_leader_contact < self.cfg.election_timeout_ms[0]):
+            return  # section 6: a current leader is alive, so this vote request is disruptive
         if m.term > self.term:
             self._become_follower(m.term, now)
             self.leader_id = None

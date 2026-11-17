@@ -16,6 +16,9 @@ ValueError when no mode can run the config or when a rule below is broken:
       secagg.group_size so that the cohort splits into >= 2 groups (the E6 setting); the rule then
       runs across group means.
   async (FedBuff) has no synchronous cohort, which SecAgg masks and grouped sums need: rejected.
+      Nor can distributed DP size its per-client noise share without a fixed cohort: central DP only.
+  compression after distributed DP noise is not supported (the noise shares assume dense, exact
+      sums): use central DP. (compress + secagg is rejected in config._validate_extensions.)
 """
 
 from __future__ import annotations
@@ -125,6 +128,10 @@ def check_config(cfg: dict[str, Any]) -> None:
             raise ValueError("async (FedBuff) is incompatible with secagg: masks need a synchronous cohort")
         if int(cfg["aggregation"]["group_size"]) > 1:
             raise ValueError("async (FedBuff) is incompatible with aggregation.group_size > 1")
+        if cfg["dp"]["mode"] == "distributed":
+            raise ValueError("async (FedBuff) supports central DP only (no fixed cohort to size the noise for)")
+    if cfg["compress"]["kind"] != "none" and cfg["dp"]["mode"] == "distributed":
+        raise ValueError("compression after distributed DP noise is not supported; use central DP")
     if not modes_for(cfg):
         raise ValueError(
             f"no execution mode can run aggregator {agg!r} with transforms {sorted(transforms_required(cfg))}")

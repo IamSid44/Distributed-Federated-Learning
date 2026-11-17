@@ -1,0 +1,32 @@
+# E13, MNIST variant (from the deploy-mode branch's 8-method table): bytes vs accuracy on the uplink with
+# the McMahan CNN (1.66M parameters), N = 10, K = 5 per round, Dirichlet(0.5) label skew, 30 rounds,
+# plain mode (compression does not compose with SecAgg; validate() forbids it). Same compressors as the
+# CIFAR grid (dfl/plugins/compress.py); their wire formats differ slightly from that branch's
+# (top-k sends a d-bit mask when cheaper than int32 indices, QSGD has one norm per 512-coordinate bucket
+# and s = 2^bits - 1 levels: bits 4 ~ 16 levels, bits 2 ~ 4 levels). q8 and QSGD run without error
+# feedback (unbiased), top-k with it except topk1-noef.
+#   python -m dfl.grid experiments/e13/mnist_grid.yaml [--dry-run]
+#   python analysis/e13.py --tag mnist   ->  figures/mnist_e13_compression.png, mnist_e13_summary.csv
+# Hardware: CPU or GPU; 8 methods x 3 seeds = 24 runs of 30 rounds of 5 clients.
+base: ../spec_base.yaml
+name: mnist_e13
+seeds: [0, 1, 2]
+fixed:
+  clients.n: 10
+  round.cohort_size: 5
+  round.min_participants: 5
+  rounds: 30
+  train.local_epochs: 1
+  split.kind: dirichlet
+  split.alpha: 0.5
+  eval.every: 2
+axes:
+  comp:
+    none: {compress.kind: none}
+    q8: {compress.kind: q8, compress.error_feedback: false}
+    qsgd4bit: {compress.kind: qsgd, compress.bits: 4, compress.error_feedback: false}
+    qsgd2bit: {compress.kind: qsgd, compress.bits: 2, compress.error_feedback: false}
+    topk10-ef: {compress.kind: topk, compress.k_frac: 0.1, compress.error_feedback: true}
+    topk1-ef: {compress.kind: topk, compress.k_frac: 0.01, compress.error_feedback: true}
+    topk01-ef: {compress.kind: topk, compress.k_frac: 0.001, compress.error_feedback: true}
+    topk1-noef: {compress.kind: topk, compress.k_frac: 0.01, compress.error_feedback: false}

@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from common import FIGS, describe, grid_runs, out_name, parse_args, prefix  # noqa: E402
 
 DEFENSES = ["fedavg", "median", "trimmed", "krum", "multikrum", "normclip", "fltrust"]
-ATTACKS = ["labelflip", "signflip", "backdoor", "alie", "adaptive"]
+ATTACKS = ["labelflip", "signflip", "backdoor", "alie", "aliez1", "aliez2", "adaptive"]
 FRACS = ["f10", "f20", "f30"]
 
 

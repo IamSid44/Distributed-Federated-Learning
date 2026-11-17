@@ -5,7 +5,9 @@ server steps each method needs, and whether exact rollback reproduces the full r
 Reads runs named e12_<variant>_... written by `python -m dfl.grid experiments/e12/grid.yaml --runner unlearning`
 (each has results.json).
 
-    python analysis/e12.py  ->  figures/e12_unlearning.png, figures/e12_summary.csv
+    python analysis/e12.py  ->  figures/e12_summary.csv, figures/e12_unlearning.png   (the default point,
+                                                     variant `base`: join 10, E = 2, dt = 2)
+                                figures/e12_variants.csv, figures/e12_variants.png  (every variant)
 """
 
 from __future__ import annotations
@@ -61,7 +63,7 @@ def main() -> None:
     summary["method"] = pd.Categorical(summary["method"], METHODS)
     summary["variant"] = pd.Categorical(summary["variant"], ordered(summary["variant"], VARIANTS))
     summary = summary.sort_values(["variant", "method"])
-    summary.to_csv(FIGS / "e12_summary.csv", index=False)
+    summary.to_csv(FIGS / "e12_variants.csv", index=False)
     print(summary.round(3).to_string(index=False))
 
     variants = [v for v in summary["variant"].cat.categories if v in set(df.variant)]
@@ -94,7 +96,45 @@ def main() -> None:
     eq = df.drop_duplicates(["variant", "seed"]).exact_equals_retrain.mean()
     fig.suptitle(f"E12: unlearning one client; exact rollback == retrain bit for bit in {eq:.0%} of runs")
     fig.tight_layout()
+    fig.savefig(FIGS / "e12_variants.png", dpi=150)
+    plt.close(fig)
+    default_point(df[df.variant == "base"])
+
+
+def default_point(df: pd.DataFrame) -> None:
+    """Per method at the default setting: accuracy, MIA, cost relative to a full retrain (e12_summary.csv)."""
+    if df.empty:
+        return
+    summary = df.groupby("method", sort=False).agg(
+        test_acc=("test_acc", "mean"), mia_auc=("mia_auc", "mean"), mia_auc_std=("mia_auc", "std"),
+        forget_fit=("forget_fit", "mean"), wall_s=("wall_s", "mean"), client_samples=("client_samples", "mean"),
+        server_steps=("server_steps", "mean"), seeds=("seed", "count")).reindex(METHODS).reset_index()
+    retrain = float(summary.set_index("method").loc["retrain", "client_samples"])
+    summary["cost_vs_retrain"] = summary["client_samples"] / retrain
+    summary.to_csv(FIGS / "e12_summary.csv", index=False)
+    print(summary.round(4).to_string(index=False))
+    same = df.drop_duplicates("seed")["exact_equals_retrain"]
+    print(f"exact rollback == full retrain, bit for bit: {int(same.sum())}/{len(same)} seeds")
+
+    fig, axes = plt.subplots(1, 3, figsize=(13, 3.8))
+    x = np.arange(len(METHODS))
+    axes[0].bar(x, summary.mia_auc, yerr=summary.mia_auc_std.fillna(0), capsize=3, color="tab:red")
+    axes[0].axhline(0.5, color="grey", ls=":", lw=1)
+    axes[0].set(title="membership inference on the forgotten client", ylabel="AUC (0.5 = forgotten)",
+                ylim=(0.4, max(0.8, float(summary.mia_auc.max()) + 0.05)))
+    axes[1].bar(x, summary.test_acc * 100, color="tab:blue")
+    axes[1].set(title="test accuracy", ylabel="%", ylim=(float(summary.test_acc.min()) * 100 - 1, 100))
+    axes[2].bar(x[1:], summary.cost_vs_retrain[1:], color="tab:green")
+    axes[2].set(title="client training cost of unlearning", ylabel="relative to full retrain")
+    for ax in axes:
+        ax.set_xticks(x, METHODS, rotation=20)
+        ax.grid(alpha=0.3, axis="y")
+    join = int(df["join"].iloc[0])
+    fig.suptitle(f"E12: unlearning a canary client (joins round {join}; {len(same)} seeds; "
+                 f"exact rollback == retrain bit for bit in {int(same.sum())}/{len(same)})")
+    fig.tight_layout()
     fig.savefig(FIGS / "e12_unlearning.png", dpi=150)
+    plt.close(fig)
 
 
 if __name__ == "__main__":

@@ -1,8 +1,16 @@
-"""E10: federated LoRA on Dolly-15k. Held-out perplexity per domain (Dolly category) vs round for
-each aggregation rule, communication per round, and the aggregation error of naive A/B averaging.
+"""E10: federated LoRA fine-tuning of a small LLM. Three views, one per subcommand:
 
-    python analysis/e10.py [--prefix e10s]   (e10s: 0.5B sweep, e10h: 1.5B headline)
-      -> figures/<prefix>_ppl.png, <prefix>_domains.png, <prefix>_comm.png, <prefix>_summary.csv
+    python analysis/e10.py [sweep] [--prefix e10s]   Dolly-15k emulation sweep (dfl.fedlora.run;
+        e10s: 0.5B sweep, e10h: 1.5B headline). Held-out perplexity per domain (Dolly category) vs
+        round per aggregation rule, communication per round, aggregation error of naive A/B averaging
+        -> figures/<prefix>_ppl.png, <prefix>_domains.png, <prefix>_comm.png, <prefix>_summary.csv
+    python analysis/e10.py flat [--prefix e10flat]   the flat-adapter grid on 6 text domains
+        (dfl.fedlora.run_flat, experiments/e10/flat_grid.yaml): perplexity, bytes, rank
+        -> figures/<prefix>_fedlora.png, <prefix>_summary.csv, <prefix>_demo.md
+    python analysis/e10.py deployed [--name e10dep] [--no-eval]   each deployed run's final adapter
+        (fetched from its blob store; the coordinator never loads the LLM) compared bit for bit with
+        the emulated twin (dfl.fedlora.run_flat on the same config) and evaluated per text domain
+        -> figures/<name>_deployment.csv   (the evaluation loads the base model: run on a GPU node)
 """
 
 from __future__ import annotations
@@ -138,22 +146,206 @@ def plot_comm(cur: pd.DataFrame, summ: pd.DataFrame, prefix: str) -> None:
     plt.close(fig)
 
 
-def main(argv: list[str] | None = None) -> None:
-    ap = argparse.ArgumentParser()
-    ap.add_argument("--prefix", default="e10s")
-    a = ap.parse_args(argv)
-    cur, summ = load(a.prefix)
+def sweep(prefix: str) -> None:
+    cur, summ = load(prefix)
     FIGS.mkdir(exist_ok=True)
     table = summ.groupby(["split", "method"]).mean(numeric_only=True).drop(columns="seed").reset_index()
     table["n_seeds"] = summ.groupby(["split", "method"]).size().to_numpy()
-    table.to_csv(FIGS / f"{a.prefix}_summary.csv", index=False)
+    table.to_csv(FIGS / f"{prefix}_summary.csv", index=False)
     cols = ["split", "method", "n_seeds", "ppl_mean", "ppl_worst", "MB_up_per_round", "MB_down_per_round",
             "GB_total", "wall_h"] + [c for c in ("agg_error_mean", "rougeL") if c in table]
     print(table[cols].round(4).to_string(index=False))
-    plot_ppl(cur, a.prefix)
-    plot_domains(summ, a.prefix)
-    plot_comm(cur, summ, a.prefix)
-    print(f"figures -> {FIGS}/{a.prefix}_*.png")
+    plot_ppl(cur, prefix)
+    plot_domains(summ, prefix)
+    plot_comm(cur, summ, prefix)
+    print(f"figures -> {FIGS}/{prefix}_*.png")
+
+
+# ------------------------------------------------------------------ flat-adapter grid (run_flat)
+FLAT_METHODS = ["local", "naive", "ffa", "flora", "full"]
+
+
+def flat_runs(prefix: str) -> tuple[pd.DataFrame, pd.DataFrame]:
+    rows, curves = [], []
+    for d in sorted(RUNS.glob(f"*_{prefix}_*")):
+        if not (d / "meta.json").exists():
+            continue
+        cfg = yaml.safe_load((d / "config.yaml").read_text())
+        parts = cfg["name"].split("_")
+        if len(parts) != 3 or parts[0] != prefix:  # <prefix>_<method>_r<rank>
+            continue
+        _, method, rank = parts
+        meta = json.loads((d / "meta.json").read_text())
+        m = pd.read_json(d / "metrics.jsonl", lines=True)
+        last = m.iloc[-1]
+        row = {"method": method, "r": int(rank[1:]), "seed": cfg["seed"], "run_id": meta["run_id"],
+               "MB_per_round": float(last.get("bytes_up", 0) + last.get("bytes_down", 0)) / 1e6,
+               "shared_params": meta["shared_params"],
+               "wall_s_per_round": float(m["round_wall_s"].dropna().mean()),
+               "ppl_before": meta["before"]["ppl_mean"]}
+        row.update(meta["final"])
+        rows.append(row)
+        if "ppl_mean" in m:
+            curves.append(m.dropna(subset=["ppl_mean"])[["committed_round", "ppl_mean"]]
+                          .assign(method=method, r=row["r"], seed=cfg["seed"]))
+    return pd.DataFrame(rows), (pd.concat(curves) if curves else pd.DataFrame())
+
+
+def flat(prefix: str) -> None:
+    df, cur = flat_runs(prefix)
+    if not len(df):
+        raise SystemExit(f"no finished {prefix} runs under {RUNS}")
+    FIGS.mkdir(exist_ok=True)
+    head = ["ppl_mean", "ppl_own_domain", "ppl_other_domains", "ppl_before"]
+    cols = [*head, "MB_per_round", "wall_s_per_round", "shared_params"]
+    cols += sorted(c for c in df.columns if c.startswith("ppl_") and c not in head)
+    cols = [c for c in cols if c in df.columns]
+    summary = df.groupby(["method", "r"])[cols].mean().reset_index()
+    summary["order"] = summary["method"].map({m: i for i, m in enumerate(FLAT_METHODS)})
+    summary = summary.sort_values(["order", "r"]).drop(columns="order")
+    summary.to_csv(FIGS / f"{prefix}_summary.csv", index=False)
+    print(summary.round(3).to_string(index=False))
+
+    fig, axes = plt.subplots(1, 3, figsize=(16, 4.3))
+    ax = axes[0]
+    for method in FLAT_METHODS:
+        sub = cur[(cur.method == method) & (cur.r == 8)] if len(cur) else cur
+        if len(sub):
+            g = sub.groupby("committed_round")["ppl_mean"].mean()
+            ax.plot(g.index, g.values, marker="o", label=method, color=COLOR.get(method, "#555555"))
+    ax.set(xlabel="round", ylabel="held-out perplexity (geo. mean over domains)", title="rank 8")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    ax = axes[1]
+    r8 = summary[(summary.r == 8) & (summary.method != "local")]
+    ax.scatter(r8.MB_per_round, r8.ppl_mean)
+    for _, row in r8.iterrows():
+        ax.annotate(row.method, (row.MB_per_round, row.ppl_mean), textcoords="offset points", xytext=(5, 3))
+    ax.set(xscale="log", xlabel="MB per round (all clients, up + down)", ylabel="final perplexity",
+           title="communication vs quality")
+    ax.grid(alpha=0.3, which="both")
+    ax = axes[2]
+    for method in ("naive", "ffa"):
+        s = summary[summary.method == method].sort_values("r")
+        ax.plot(s.r, s.ppl_mean, marker="o", label=method, color=COLOR[method])
+    ax.set(xscale="log", xticks=[4, 8, 16], xticklabels=["4", "8", "16"], xlabel="LoRA rank",
+           ylabel="final perplexity", title="rank")
+    ax.grid(alpha=0.3)
+    ax.legend(fontsize=8)
+    fig.suptitle(f"E10 ({prefix}): flat-adapter federated fine-tuning, one text domain per client")
+    fig.tight_layout()
+    fig.savefig(FIGS / f"{prefix}_fedlora.png", dpi=150)
+    plt.close(fig)
+
+    demo_runs = df[(df.method == "ffa") & (df.r == 8)].sort_values("seed")
+    demo_file = RUNS / str(demo_runs.iloc[0].run_id) / "demo.json" if len(demo_runs) else None
+    demo = json.loads(demo_file.read_text()) if demo_file is not None and demo_file.exists() else {}
+    if demo:
+        lines = ["# E10 demo: greedy completions before and after federated FFA-LoRA (rank 8)\n"]
+        for dom, x in demo.items():
+            lines += [f"## {dom}\n", f"**Prompt:** `{x['prompt']!r}`\n",
+                      "**Before:**\n", "```\n" + x["before"].strip() + "\n```\n",
+                      "**After:**\n", "```\n" + x["after"].strip() + "\n```\n"]
+        (FIGS / f"{prefix}_demo.md").write_text("\n".join(lines), encoding="utf-8")
+
+
+# ------------------------------------------------------------------ deployed runs
+def _final_blob(run_dir: Path, cfg: dict, blob_hash: str):
+    """The final adapter from the run's blob store: runs/<id>/blobs/b*/<h[:2]>/<h> (merged layout),
+    or the older layout next to deploy.state_dir."""
+    from dfl.common.serialize import bytes_to_vector
+
+    for root in (run_dir / "blobs", Path(cfg["deploy"]["state_dir"]).parent / "blobs"):
+        for b in sorted(root.glob("b*")):
+            p = b / blob_hash[:2] / blob_hash
+            if p.exists():
+                return bytes_to_vector(p.read_bytes())
+    return None
+
+
+def emulated_twins(name: str) -> dict[int, dict]:
+    """seed -> meta of the newest finished run_flat run named `name` (the emulated twin)."""
+    out: dict[int, dict] = {}
+    for d in sorted(RUNS.glob(f"*_{name}_*")):
+        if "_deploy_" in d.name or not (d / "meta.json").exists():
+            continue
+        cfg = yaml.safe_load((d / "config.yaml").read_text())
+        meta = json.loads((d / "meta.json").read_text())
+        if cfg.get("name") == name and "adapter_sha256" in meta:
+            out[int(cfg["seed"])] = meta
+    return out
+
+
+def deployed(name: str = "e10dep", evaluate: bool = True) -> list[dict]:
+    """Each deployed run of config `name`: bit-identity with its emulated twin and, with `evaluate`,
+    the final adapter's held-out perplexity per text domain (loads the base model)."""
+    twins = emulated_twins(name)
+    out = []
+    for d in sorted(RUNS.glob(f"*_{name}_deploy_*")):
+        if not (d / "meta.json").exists():
+            continue
+        cfg = yaml.safe_load((d / "config.yaml").read_text())
+        if cfg.get("name") != f"{name}_deploy":
+            continue
+        meta = json.loads((d / "meta.json").read_text())
+        seed = int(cfg["seed"])
+        twin = twins.get(seed)
+        res = {"run_id": meta["run_id"], "seed": seed, "committed": meta.get("committed"), "term": meta.get("term"),
+               "adapter_sha256": meta.get("final_model_sha256"),
+               "emulation_adapter_sha256": twin["adapter_sha256"] if twin else None}
+        res["identical_to_emulation"] = twin is not None and twin["adapter_sha256"] == res["adapter_sha256"]
+        if evaluate and meta.get("final_model_blob"):
+            res.update(evaluate_adapter(d, cfg, meta["final_model_blob"]))
+        out.append(res)
+    return out
+
+
+def evaluate_adapter(run_dir: Path, cfg: dict, blob_hash: str) -> dict:
+    """Held-out perplexity per text domain of the base model and of base + the final adapter."""
+    import math
+
+    import torch
+
+    from dfl.fedlora.lora import LoRATrainer
+    from dfl.fedlora.textdomains import load_domain
+    from dfl.workloads import fedlora_settings
+
+    blob = _final_blob(run_dir, cfg, blob_hash)
+    if blob is None:
+        return {"note": "final adapter blob not found"}
+    fl = fedlora_settings(cfg)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    trainer = LoRATrainer(fl, device, int(cfg["seed"]))
+    zero = trainer.init_model(int(cfg["seed"])) * 0  # B = 0: the base model
+    res, logs = {}, []
+    for dom in fl["domains"][: int(cfg["clients"]["n"])]:
+        data = load_domain(fl["model"], dom, int(fl["seq_len"]), int(fl["n_train"]), int(fl["n_test"]))
+        res[f"ppl_{dom}_before"] = trainer.evaluate(zero, data["test"])["ppl"]
+        res[f"ppl_{dom}"] = trainer.evaluate(blob, data["test"])["ppl"]
+        logs.append(math.log(res[f"ppl_{dom}"]))
+    res["ppl_mean"] = math.exp(sum(logs) / len(logs))
+    return res
+
+
+def main(argv: list[str] | None = None) -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", nargs="?", default="sweep", choices=["sweep", "flat", "deployed"])
+    ap.add_argument("--prefix", help="sweep: e10s (default) | e10h; flat: e10flat (default)")
+    ap.add_argument("--name", default="e10dep", help="deployed: the config name (its runs are <name>_deploy)")
+    ap.add_argument("--no-eval", action="store_true", help="deployed: only the bit-identity check")
+    a = ap.parse_args(argv)
+    if a.cmd == "sweep":
+        sweep(a.prefix or "e10s")
+        return
+    if a.cmd == "flat":
+        flat(a.prefix or "e10flat")
+        return
+    dep = deployed(a.name, evaluate=not a.no_eval)
+    if not dep:
+        raise SystemExit(f"no finished {a.name}_deploy runs under {RUNS}")
+    FIGS.mkdir(exist_ok=True)
+    pd.DataFrame(dep).to_csv(FIGS / f"{a.name}_deployment.csv", index=False)
+    print(pd.DataFrame(dep).T.to_string())
 
 
 if __name__ == "__main__":

@@ -16,6 +16,7 @@ from dfl.common.hashing import json_hash
 
 DEFAULTS: dict[str, Any] = {
     "name": "run",
+    "workload": "vision",            # vision | fedlora (deployed FedLoRA, E10: see dfl.workloads)
     "seed": 0,
     "device": "cuda",
     "rounds": 50,
@@ -115,7 +116,7 @@ DEFAULTS: dict[str, Any] = {
     },
     # Update compression (WP12), FL uplink and gossip exchange. Incompatible with SecAgg.
     "compress": {
-        "kind": "none",              # none | topk | randk | qsgd | sign
+        "kind": "none",              # none | topk | randk | qsgd | sign | q8 (8-bit uniform quantization)
         "k_frac": 0.01,              # topk / randk: fraction of coordinates kept
         "bits": 4,                   # qsgd: quantization bits
         "error_feedback": True,      # keep the compression residual and add it to the next update
@@ -125,7 +126,7 @@ DEFAULTS: dict[str, Any] = {
     },
     # Emulation engine: batched trains a chunk of clients at once with torch.func.vmap.
     "emulation": {"batched": False, "chunk": 256},
-    # Decentralized learning (E13): D-PSGD over a fixed topology with SWIM membership.
+    # Decentralized learning (E14): D-PSGD over a fixed topology with SWIM membership.
     "gossip": {
         "topology": "ring",          # ring | torus | regular | exponential | complete
         "degree": 4,                 # regular: random d-regular graph
@@ -139,6 +140,7 @@ DEFAULTS: dict[str, Any] = {
         "detect_steps": 0,           # steps before membership notices a departure
         "eval_nodes": 8,             # nodes whose own model is evaluated each eval step
         "compress_gamma": 1.0,       # CHOCO consensus step size when a compressor is set
+        "stale_mix": False,          # sync: undetected departed nodes keep their frozen last model in the mix
         "swim": {"period_s": 1.0, "ping_timeout_s": 0.3, "indirect_k": 3, "suspect_s": 3.0},
     },
     # Federated LoRA fine-tuning (E10): one Dolly-15k category per domain.
@@ -150,13 +152,34 @@ DEFAULTS: dict[str, Any] = {
         "max_len": 512,
         "domains": ["open_qa", "general_qa", "classification", "closed_qa", "brainstorming",
                     "information_extraction", "summarization", "creative_writing"],
+        # Deployed FedLoRA (workload: fedlora): client i fine-tunes on text domain i through the real
+        # Raft control plane and blob store (dfl.workloads, dfl.fedlora.lora / textdomains).
+        "deploy": {
+            "model": "Qwen/Qwen2.5-0.5B-Instruct",
+            "domains": ["math", "code", "medical", "encyclopedia", "dialogue", "news"],
+            "seq_len": 256,
+            "n_train": 640,
+            "n_test": 64,
+            "method": "ffa",         # naive | ffa (deployable); flora | full | local (run_flat only)
+            "r": 8,
+            "alpha": 16,             # scale alpha / r = 2
+            "lr": 5.0e-4,            # AdamW on the adapter
+            "full_lr": 1.0e-3,       # plain SGD for the full fine-tune
+            "local_steps": 10,
+            "batch_size": 4,
+            "eval_every": 5,         # run_flat: rounds between held-out evaluations
+            "demo_tokens": 60,       # run_flat: greedy tokens per before/after completion (0: none)
+        },
     },
     # Observability: push events to a collector at host:port (env DFL_OBS_ADDR wins). None: local only.
     "obs": {"push": None},
-    # Asynchronous FedBuff (WS5, emulation, plain mode only); `rounds` then counts server steps.
+    # Asynchronous FedBuff (WS5, plain mode only); `rounds` then counts server steps.
     # Staleness discount s(tau) = (1 + tau)^-staleness_exponent scales an update before the configured
     # aggregator (fedavg) averages the buffer with the usual sample weights; 0 disables the discount.
-    "async": {"enabled": False, "concurrency": 10, "buffer": 10, "staleness_exponent": 0.5},
+    # Deployment: every live client trains back to back; a round closes once `buffer` updates are in
+    # (or after max_wait_s), and the leader applies s(tau) from each update's logged base round.
+    "async": {"enabled": False, "concurrency": 10, "buffer": 10, "staleness_exponent": 0.5,
+              "max_wait_s": 120.0},
     # Differential privacy (WS4, emulation): see dfl.plugins.transforms for the modes.
     "dp": {
         "mode": "off",               # off | clip | central | distributed
@@ -167,8 +190,11 @@ DEFAULTS: dict[str, Any] = {
         "scale_bits": None,          # distributed: None derives s from the wraparound bound
         "mia": False,                # loss-threshold membership inference on the final model
     },
-    # Byzantine clients (WS3, emulation). fraction of N is malicious, chosen once per run.
-    "attack": {"name": "none", "fraction": 0.0, "params": {}, "start_round": 0},
+    # Byzantine clients (WS3). fraction of N is malicious, chosen once per run (seeded, the same set in
+    # emulation and deployment: dfl.plugins.attacks.malicious_indices); clients: explicit indices instead.
+    "attack": {"name": "none", "fraction": 0.0, "params": {}, "start_round": 0, "clients": None},
+    # Start from a checkpoint instead of a fresh init: a flat-vector .safetensors (or a .pt tensor).
+    "init": {"model_path": None},
     # Deterministic fault injection. failpoints: [{round: 3, point: after_aggregated}, ...]
     # scenario: path to a chaos timeline YAML (deployment, dfl.chaos), None: no scenario.
     "chaos": {"failpoints": [], "scenario": None},
@@ -242,9 +268,10 @@ def validate(cfg: dict[str, Any]) -> None:
     check_config(cfg)
 
 
-COMPRESS_KINDS = ("none", "topk", "randk", "qsgd", "sign")
+COMPRESS_KINDS = ("none", "topk", "randk", "qsgd", "sign", "q8")
 GOSSIP_TOPOLOGIES = ("ring", "torus", "regular", "exponential", "complete")
 FEDLORA_METHODS = ("naive", "ffa", "flora", "full")
+WORKLOADS = ("vision", "fedlora")
 PLAIN_AGGREGATORS = ("fedavg", "fedprox")  # FedBuff applies a plain buffered mean, nothing else
 
 
@@ -270,10 +297,17 @@ def _validate_extensions(cfg: dict[str, Any]) -> None:
     if c["kind"] != "none":
         _check(not sa["enabled"], "compress is incompatible with secagg (masked sums need dense updates)")
 
+    _check(cfg["workload"] in WORKLOADS, f"workload must be one of {WORKLOADS}")
+    init = cfg["init"]["model_path"]
+    _check(init is None or isinstance(init, str), "init.model_path must be null or a path")
+
     if cfg["async"]["enabled"]:
         a = cfg["async"]
         _check(int(a["concurrency"]) >= 1 and int(a["buffer"]) >= 1, "async.concurrency and async.buffer must be >= 1")
         _check(float(a["staleness_exponent"]) >= 0, "async.staleness_exponent must be >= 0")
+        _check(float(a["max_wait_s"]) > 0, "async.max_wait_s must be > 0")
+        _check(int(a["buffer"]) >= int(cfg["round"]["min_participants"]),
+               "async.buffer must be >= round.min_participants (a full buffer closes the round)")
         agg = cfg["aggregation"]["aggregator"]
         _check(agg in PLAIN_AGGREGATORS, f"async (FedBuff) is incompatible with robust aggregator {agg!r}")
 
@@ -296,6 +330,23 @@ def _validate_extensions(cfg: dict[str, Any]) -> None:
     f = cfg["fedlora"]
     _check(f["method"] in FEDLORA_METHODS, f"fedlora.method must be one of {FEDLORA_METHODS}")
     _check(int(f["rank"]) >= 1 and int(f["max_len"]) >= 1, "fedlora.rank and fedlora.max_len must be >= 1")
+    fd = f["deploy"]
+    from dfl.fedlora import DEPLOY_METHODS  # pure Python: no llm extra needed
+
+    _check(fd["method"] in DEPLOY_METHODS, f"fedlora.deploy.method must be one of {DEPLOY_METHODS}")
+    _check(all(int(fd[k]) >= 1 for k in ("r", "seq_len", "n_train", "local_steps", "batch_size")),
+           "fedlora.deploy: r, seq_len, n_train, local_steps and batch_size must be >= 1")
+    if cfg["workload"] == "fedlora":
+        from dfl.workloads import DEPLOYABLE
+
+        _check(fd["method"] in DEPLOYABLE, f"workload fedlora: fedlora.deploy.method must be one of {DEPLOYABLE}")
+        _check(len(fd["domains"]) >= int(cfg["clients"]["n"]),
+               "workload fedlora: fedlora.deploy.domains needs one text domain per client")
+
+    ac = cfg["attack"]
+    _check(ac["clients"] is None or (isinstance(ac["clients"], list)
+                                     and all(0 <= int(i) < int(cfg["clients"]["n"]) for i in ac["clients"])),
+           "attack.clients must be null or a list of client indices in [0, N)")
 
     push = cfg["obs"]["push"]
     _check(push is None or (isinstance(push, str) and push.rpartition(":")[2].isdigit()),

@@ -1,9 +1,9 @@
-"""CLI for E13 gossip learning.
+"""CLI for E14 gossip learning.
 
 Emulation, one run or a whole grid (a YAML with `axes`, same format as dfl.grid; finished runs
 are skipped, so an interrupted sweep resumes):
 
-    python -m dfl.gossip.run --config experiments/e13/topo.yaml [--dry-run] [key=value ...]
+    python -m dfl.gossip.run --config experiments/e14/topo.yaml [--dry-run] [key=value ...]
     python -m dfl.gossip.run --config experiments/spec_base.yaml gossip.topology=ring clients.n=16
 
 Deployment smoke test: N gossip peers (dfl.gossip.node) as local processes over gRPC:

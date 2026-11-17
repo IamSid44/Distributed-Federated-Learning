@@ -78,10 +78,10 @@ def test_round_firings():
 def test_example_scenarios_parse():
     files = sorted((ROOT / "experiments" / "chaos").glob("*.yaml"))
     assert {f.stem for f in files} >= {"leader_kill", "partition_leader", "slow_links", "client_churn",
-                                        "mixed_200"}
+                                        "mixed_200", "mixed", "smoke"}
     for f in files:
         sc = S.load(f)
-        assert sc.events, f
+        assert sc.events or sc.failpoints, f
         S.schedule(sc, 3600)
 
 
@@ -205,3 +205,109 @@ def test_engine_fault_lifecycle_start_end():
     assert starts["f3"]["n_links"] == 1 and starts["f3"]["target"] == "coord_r1"
     assert ("resume", "coord_r1") in c.calls and ("start", "coord_r1") in c.calls  # heal: down -> start
     assert ("resume", "client0") in c.calls and not eng.open
+
+
+# ---------------------------------------------------------------- at_phase and byzantine
+def test_scenario_compiles_exact_faults_into_the_config(tmp_path):
+    """Exact faults (a failpoint, a byzantine switch) become config overrides of every process; an
+    at_phase fault stays a runtime event."""
+    from dfl.config import load_config
+    from dfl.deploy.plan import build
+
+    doc = {"seed": 1, "failpoints": [{"round": 3, "point": "after_aggregated"}],
+           "timeline": [{"at_round": 4, "action": "byzantine", "attack": "backdoor", "clients": [2, 1],
+                         "params": {"boost": 3.0}},
+                        {"at_phase": {"round": 5, "phase": "collecting"}, "action": "netem", "src": "proc:client0",
+                         "params": {"delay_ms": 100}}]}
+    sc = S.parse(doc)
+    assert S.compile_attack(sc) == {"name": "backdoor", "params": {"boost": 3.0}, "start_round": 4,
+                                    "clients": [1, 2], "fraction": 0.0}
+    runtime = [e for e in sc.events if e.action != "byzantine"]
+    assert len(runtime) == 1 and runtime[0].at_phase == (5, "collecting") and runtime[0].round_based
+    import yaml
+
+    f = tmp_path / "s.yaml"
+    f.write_text(yaml.safe_dump(doc))
+    plan = build(str(ROOT / "experiments" / "e1" / "iid.yaml"), ["127.0.0.1"], ["clients.n=4", "rounds=9"],
+                 replicas=3, base=40000, local_root=str(tmp_path / "loc"), runs_root=tmp_path / "runs",
+                 scenario=str(f), stamp="S")
+    ov = plan["meta"]["overrides"]
+    assert any("after_aggregated" in o for o in ov) and any(o.startswith("attack=") and "backdoor" in o for o in ov)
+    cfg = load_config(plan["meta"]["config"], ov)
+    assert cfg["chaos"]["failpoints"] == [{"round": 3, "point": "after_aggregated"}]
+    assert cfg["attack"]["name"] == "backdoor" and cfg["attack"]["clients"] == [1, 2]
+    assert cfg["attack"]["start_round"] == 4 and cfg["attack"]["params"] == {"boost": 3.0}
+    from dfl.plugins.attacks import malicious_indices
+
+    assert malicious_indices(cfg["attack"], 4, 0) == {1, 2}
+
+
+@pytest.mark.parametrize("bad", [
+    {"action": "byzantine", "at": 3, "attack": "backdoor", "clients": [1]},              # time trigger
+    {"action": "byzantine", "at_round": 1, "clients": [1]},                              # no attack
+    {"action": "byzantine", "at_round": 1, "attack": "backdoor"},                        # no clients/fraction
+    {"action": "byzantine", "at_round": 1, "attack": "backdoor", "clients": [1], "fraction": 0.2},
+    {"action": "byzantine", "at_round": 1, "attack": "backdoor", "clients": [1], "target": "leader"},
+    {"action": "kill", "at_round": 1, "target": "leader", "clients": [1]},               # byzantine key elsewhere
+    {"action": "kill", "at_phase": {"round": 1, "phase": "voting"}, "target": "leader"},  # unknown phase
+    {"action": "kill", "at_phase": 3, "target": "leader"},
+])
+def test_rejects_bad_byzantine_and_phase_events(bad):
+    with pytest.raises(ValueError):
+        S.parse({"timeline": [bad]})
+
+
+def test_only_one_byzantine_event():
+    ev = {"action": "byzantine", "at_round": 1, "attack": "backdoor", "fraction": 0.2}
+    with pytest.raises(ValueError):
+        S.parse({"timeline": [ev, {**ev, "at_round": 2}]})
+    sc = S.parse({"timeline": [{**ev, "at_phase": {"round": 2}, "at_round": None}]})
+    assert sc.events[0].at_phase == (2, "after_open")
+    assert S.compile_attack(sc)["start_round"] == 2 and S.compile_attack(sc)["fraction"] == 0.2
+
+
+def test_phase_due():
+    ev = S.parse_event({"at_phase": {"round": 3, "phase": "keys"}, "action": "kill", "target": "leader"}, 0)
+    assert not S.phase_due(ev, {(3, "collecting")}, 3)
+    assert S.phase_due(ev, {(3, "keys")}, 3)
+    assert S.phase_due(ev, set(), 4)  # a mode that never passes `keys`: the next round releases it
+
+
+class PhaseCluster(RecordingCluster):
+    def __init__(self, batches):
+        super().__init__()
+        self.batches = list(batches)
+
+    async def coord_events(self, kinds=None):
+        return self.batches.pop(0) if self.batches else []
+
+
+def test_engine_fires_at_phase_on_phase_events_and_logs_byzantine():
+    from dfl.obs import emit
+
+    doc = {"timeline": [
+        {"at_phase": {"round": 2, "phase": "collecting"}, "action": "kill", "target": "leader",
+         "restart_after": "never"},
+        {"at_phase": {"round": 2, "phase": "unmasking"}, "action": "pause", "target": "leader", "for": 0.01},
+        {"at_round": 1, "action": "byzantine", "attack": "backdoor", "clients": [0]}]}
+    c = PhaseCluster([[{"event": "phase", "round_id": 1, "point": "collecting"}],
+                      [{"event": "phase", "round_id": 2, "point": "after_open"}],
+                      [{"event": "phase", "round_id": 2, "point": "collecting"}],
+                      [{"event": "phase", "round_id": 3, "point": "after_open"}]])
+    eng = Engine({"nodes": []}, S.parse(doc), cluster=c)
+
+    async def go():
+        fired = []
+        for _ in range(4):
+            fired.append([e.index for e in await eng._poll_phases()])
+        await eng.fire(eng.sc.events[2], 0)
+        return fired
+
+    try:
+        fired = asyncio.run(go())
+    finally:
+        emit.reset()
+    assert fired == [[], [], [0], [1]]  # (2, collecting) seen; unmasking never comes, round 3 releases it
+    byz = [r for r in eng.records if r["action"] == "byzantine"]
+    assert [r["phase"] for r in byz] == ["start", "end"] and byz[0]["target"] == "client0"
+    assert not [x for x in c.calls if x[0] not in ("set_rule", "clear_rule")]  # nothing injected for it

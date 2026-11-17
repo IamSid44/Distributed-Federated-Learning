@@ -1,4 +1,4 @@
-"""D-PSGD / AD-PSGD (E13): consensus on toy problems and the emulator end to end."""
+"""D-PSGD / AD-PSGD (E14): consensus on toy problems and the emulator end to end."""
 
 from __future__ import annotations
 
@@ -133,6 +133,21 @@ def test_churn_leave_detect_and_rejoin(monkeypatch):
     # after detection the topology is rebuilt over the survivors: still a connected ring
     assert T.connected(g.adj, g.alive) and (g.adj.sum(1)[g.alive] == 2).all()
     assert rows[1]["spectral_gap"] != rows[-1]["spectral_gap"]
+
+
+def test_stale_mix_keeps_the_departed_model_in_the_average(monkeypatch):
+    # node 1 leaves at step 2 and is never detected: with stale_mix its frozen model stays in its
+    # neighbours' averages; without, the exchange times out and the weight stays on the sender
+    ev = '[{step: 2, leave: [1]}]'
+    common = ["gossip.topology=ring", f"gossip.churn.events={ev}", "gossip.detect_steps=1000"]
+    stale, rs = _gossip(monkeypatch, *common, "gossip.stale_mix=true")
+    drop, rd = _gossip(monkeypatch, *common)
+    w = stale.W.cpu().numpy()
+    assert w[1, 1] == 1.0 and w[1].sum() == 1.0  # the departed row is frozen
+    assert w[0, 1] > 0 and w[2, 1] > 0  # its neighbours still pull its last model
+    assert drop.W.cpu().numpy()[0, 1] == 0.0
+    assert [r["alive"] for r in rs] == [r["alive"] for r in rd] == [8, 8, 7, 7, 7, 7, 7, 7]
+    assert rs[-1]["consensus"] != rd[-1]["consensus"]
 
 
 def test_batched_matches_sequential(monkeypatch):

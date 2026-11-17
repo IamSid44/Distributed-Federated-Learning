@@ -1,8 +1,10 @@
 """E9: what does privacy cost in accuracy, and what does it buy?
 
     python analysis/e9.py [--tag cifar]  ->  figures/e9_accuracy_vs_epsilon.png, figures/e9_summary.csv,
-                                figures/e9_inversion.png, figures/e9_inversion.csv
-(the gradient-inversion figure is only made for the default, MNIST, tag)
+                                figures/e9_inversion.png, figures/e9_inversion.csv,
+                                figures/e9_shadow.csv
+(the gradient-inversion figure is only made for the default, MNIST, tag; e9_shadow.csv summarizes the
+latest `python -m dfl.privacy.shadow --prefix <tag_>e9` run: shadow-model MIA AUC per cohort / mode / sigma)
 """
 
 from __future__ import annotations
@@ -112,6 +114,25 @@ def inversion() -> None:
     fig.savefig(FIGS / "e9_inversion.png", dpi=150)
 
 
+def shadow(pfx: str, tag: str) -> None:
+    """Shadow-model MIA AUC (dfl.privacy.shadow) next to the loss-threshold AUC, per grid point."""
+    runs = sorted(d for d in RUNS.glob(f"*_{pfx}shadow") if (d / "results.json").exists())
+    if not runs:
+        print(f"no {pfx}shadow run (python -m dfl.privacy.shadow --prefix {pfx})")
+        return
+    rows = json.loads((runs[-1] / "results.json").read_text())
+    df = pd.DataFrame(rows)
+    if df.empty:
+        return
+    parts = df["name"].str.removeprefix(pfx + "_").str.split("_")
+    df = df.assign(cohort=parts.str[0], mode=parts.str[1], sigma=parts.str[2].str[1:].astype(float))
+    s = df.groupby(["cohort", "mode", "sigma"]).agg(
+        shadow_auc=("shadow_auc", "mean"), shadow_auc_std=("shadow_auc", "std"), epsilon=("epsilon", "mean"),
+        acc=("final_test_acc", "mean"), seeds=("seed", "count")).reset_index()
+    s.to_csv(out_name("e9", "shadow", tag, "csv"), index=False)
+    print(s.round(4).to_string(index=False))
+
+
 def main(argv: list[str] | None = None) -> None:
     tag = parse_args(__doc__, argv).tag
     FIGS.mkdir(exist_ok=True)
@@ -120,6 +141,7 @@ def main(argv: list[str] | None = None) -> None:
         accuracy_vs_epsilon(df, cfg0, tag)
     else:
         print("no finished E9 grid runs")
+    shadow(prefix("e9", tag), tag)
     if not tag:
         inversion()
 

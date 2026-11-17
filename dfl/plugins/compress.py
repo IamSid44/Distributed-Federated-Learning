@@ -1,4 +1,4 @@
-"""Update compression (E13 part 2): top-k, rand-k, QSGD and scaled-sign, with optional error feedback.
+"""Update compression (E13): top-k, rand-k, QSGD, 8-bit and scaled-sign, with optional error feedback.
 
 A compressor is a callable `compress(vec, state) -> (vec_hat, nbytes)`: `vec_hat` is what the receiver
 reconstructs, `nbytes` the exact size of the message on the wire. `state` is a plain dict owned by the
@@ -16,6 +16,9 @@ Wire formats (values are float32, 4 bytes):
   qsgd   per bucket of 512 coordinates one float32 L2 norm, then per coordinate a sign bit and a
          `bits`-bit level in 0..s with s = 2^bits - 1 (Alistarh et al. 2017, with bucketing)
                                                     4 ceil(d / 512) + ceil(d (bits + 1) / 8)
+  q8     one float32 scale max|v|, then per coordinate a signed byte in -127..127 obtained by stochastic
+         rounding of 127 v / max|v| (unbiased; `rescale` and `bits` do not apply)
+                                                    d + 4
   sign   one sign bit per coordinate and the mean magnitude ||v||_1 / d as a float32
                                                     4 + ceil(d / 8)
 
@@ -38,7 +41,7 @@ from typing import Any
 
 import torch
 
-KINDS = ("none", "topk", "randk", "qsgd", "sign")
+KINDS = ("none", "topk", "randk", "qsgd", "q8", "sign")
 VALUE_BYTES = 4            # float32 on the wire
 SEED_BYTES = 8
 BUCKET = 512               # QSGD bucket size: one norm per BUCKET coordinates
@@ -72,6 +75,8 @@ class Compressor:
             return VALUE_BYTES * k + SEED_BYTES
         if self.kind == "qsgd":
             return VALUE_BYTES * math.ceil(d / self.bucket) + math.ceil(d * (self.bits + 1) / 8)
+        if self.kind == "q8":
+            return d + VALUE_BYTES
         return VALUE_BYTES + math.ceil(d / 8)                   # sign
 
     def ratio(self, d: int) -> float:
@@ -122,6 +127,12 @@ class Compressor:
         out = (x.sign() * level * (norm / s)).view(-1)[:d]
         return out if self.rescale else out / (1.0 + self.omega)
 
+    def _q8(self, v: torch.Tensor, state: dict) -> torch.Tensor:
+        scale = v.abs().max().clamp_min(1e-30)
+        x = v / scale * 127.0
+        u = torch.rand(x.shape, generator=self._gen(state, v.device), device=v.device, dtype=v.dtype)
+        return torch.floor(x + u).clamp(-127, 127) * (scale / 127.0)  # E[floor(x + u)] = x
+
     @staticmethod
     def _sign(v: torch.Tensor) -> torch.Tensor:
         pm = torch.where(v >= 0, 1.0, -1.0).to(v.dtype)
@@ -134,6 +145,8 @@ class Compressor:
             return self._randk(v, state)
         if self.kind == "qsgd":
             return self._qsgd(v, state)
+        if self.kind == "q8":
+            return self._q8(v, state)
         return self._sign(v)
 
     def __call__(self, vec: torch.Tensor, state: dict) -> tuple[torch.Tensor, int]:

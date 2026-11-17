@@ -1,14 +1,27 @@
-"""Five-act live demonstration driver. The .ps1 / .sh wrappers next to this file only pick the venv
-Python and call it, so Windows and POSIX behave identically.
+"""Live demonstration driver: five acts plus an optional sixth. The .ps1 / .sh wrappers next to this
+file only pick the venv Python and call it, so Windows and POSIX behave identically.
 
+    python scripts/demo/demo.py prepare                        # once: the checkpoint the acts start from
     python scripts/demo/demo.py act1|act2|act3|act4|act5|all   [options]
+    python scripts/demo/demo.py act4 --deployed                # act 4 as a deployment: Byzantine client processes
+    python scripts/demo/demo.py act6                           # optional (GPU laptop): federated LoRA, deployed
     python scripts/demo/demo.py record  actN                   # headless run + saved backup (runs/_demo/backup/)
     python scripts/demo/demo.py replay  actN [--speed 5]       # backup into the dashboard (no cluster needed)
+
+prepare trains the demo model (small CNN, MNIST) for a few emulated rounds and saves it as
+datasets/checkpoints/demo_small_cnn.safetensors; every act then starts from it (init.model_path), so
+accuracy is meaningful from round 1 instead of climbing from 10%. --no-checkpoint starts from the
+seeded init instead (and an act runs without one, with a note, when prepare was never run).
 
 Each act: start the dashboard (ingest port) -> launch the run with DFL_OBS_ADDR pointing at it -> inject
 the act's chaos scenario -> post-run checkers (dfl.checkers.post) -> one verdict banner, green or red.
 Acts 1 to 3 and 5 are real deployments (separate processes over gRPC, Raft replicas, chaos proxies);
-act 4 is the emulation (no Raft, so no dashboard by default, the output is a table).
+act 4 is the emulation (no Raft, so no dashboard by default, the output is a table); `act4 --deployed`
+runs it as two deployments instead (FedAvg, then the grouped median), the attackers being real client
+processes switched on by the scenario's `byzantine` event, with the backdoor success rate (ASR) live on
+the dashboard. Act 6 federates LoRA adapters of a small LLM over the same control plane (GPU, and the
+model and text domains cached once: python -m dfl.fedlora.run_flat --config experiments/e10/deploy.yaml
+--prefetch; --smoke uses the offline tiny model instead).
 
 Sizes: --profile laptop (default) or cluster, and every size can be set by flag or environment variable
 (DEMO_ROUNDS, DEMO_CLIENTS, DEMO_REPLICAS, DEMO_SEED, DEMO_PROFILE, DEMO_DASH_PORT, DEMO_OBS_PORT,
@@ -38,12 +51,15 @@ BACKUP = DEMO / "backup"
 CFG = ROOT / "experiments" / "demo"
 CHAOS = ROOT / "experiments" / "chaos"
 WIN = os.name == "nt"
+CKPT = Path(os.environ.get("DFL_DATA") or ROOT / "datasets") / "checkpoints" / "demo_small_cnn.safetensors"
 
 # (rounds, clients) per act and profile. "cluster" is the same code with bigger numbers, still on this
 # machine's loopback; for real nodes use scripts/slurm/deploy.sbatch with the same scenario files.
 SIZES = {
-    "laptop": {"act1": (5, 5), "act2": (6, 5), "act3": (5, 6), "act4": (10, 20), "act5": (8, 6)},
-    "cluster": {"act1": (20, 10), "act2": (30, 20), "act3": (20, 20), "act4": (30, 100), "act5": (40, 20)},
+    "laptop": {"act1": (5, 5), "act2": (6, 5), "act3": (5, 6), "act4": (10, 20), "act5": (8, 6),
+               "act4d": (8, 10), "act6": (2, 4)},
+    "cluster": {"act1": (20, 10), "act2": (30, 20), "act3": (20, 20), "act4": (30, 100), "act5": (40, 20),
+                "act4d": (20, 40), "act6": (4, 4)},
 }
 TITLES = {
     "act1": "Act 1: emulation and deployment give the same model",
@@ -51,7 +67,9 @@ TITLES = {
     "act3": "Act 3: SecAgg+ with a dropout and a leader kill during unmasking",
     "act4": "Act 4: Byzantine clients versus group size (robustness vs privacy)",
     "act5": "Act 5: mixed chaos on three hosts",
+    "act6": "Act 6 (optional): federated LoRA on a small LLM, same control plane",
 }
+ACTS = ["act1", "act2", "act3", "act4", "act5"]  # `all`; act6 is opt-in (GPU, a cached LLM)
 
 # ---------------------------------------------------------------- console helpers
 if WIN:
@@ -180,14 +198,16 @@ def story(run_dir: Path, limit: int = 45) -> str:
             ev = e.get("event")
             t = e.get("t", 0.0)
             if ev == "became_leader":
-                rows.append((t, f"{e['node']} became LEADER of term {e['term']} (log has {e.get('committed')} commits)"))
+                rows.append((t, f"{e['node']} became LEADER of term {e['term']} "
+                                f"(log has {e.get('committed')} commits)"))
             elif ev == "failpoint":
                 rows.append((t, f"{e['node']} hit failpoint '{e.get('point')}' in round {e.get('round_id')}: exits"))
             elif ev == "resume_round":
                 rows.append((t, f"{e['node']} took over round {e.get('round_id')} in phase {e.get('phase')} "
                                 f"({e.get('accepted')} updates already accepted)"))
             elif ev == "group_failed":
-                rows.append((t, f"{e['node']} group {e.get('group')} failed in round {e.get('round_id')}: {e.get('error')}"))
+                rows.append((t, f"{e['node']} group {e.get('group')} failed in round {e.get('round_id')}: "
+                                f"{e.get('error')}"))
             elif ev == "finished":
                 rows.append((t, f"{e['node']} finished after {e.get('committed')} committed rounds"))
     for e in jsonl(run_dir / "chaos.jsonl"):
@@ -222,10 +242,12 @@ def run_meta(run_dir: Path) -> dict:
 class Demo:
     def __init__(self, act: str, a: argparse.Namespace):
         self.act, self.a = act, a
-        rounds, clients = SIZES[a.profile][act]
+        size_key = "act4d" if act == "act4" and a.deployed else act
+        rounds, clients = SIZES[a.profile][size_key]
         self.rounds = a.rounds or rounds
         self.clients = a.clients or clients
-        self.k = a.k or (max(1, self.clients // 2) if act == "act4" else min(self.clients, max(3, self.clients // 2)))
+        self.k = a.k or (max(1, self.clients // 2) if act == "act4" else
+                         self.clients if act == "act6" else min(self.clients, max(3, self.clients // 2)))
         self.replicas = a.replicas
         self.work = DEMO / act
         self.work.mkdir(parents=True, exist_ok=True)
@@ -243,7 +265,17 @@ class Demo:
     def overrides(self, name: str) -> list[str]:
         ov = [f"name={name}", f"seed={self.a.seed}", f"rounds={self.rounds}", f"clients.n={self.clients}",
               f"round.min_participants={self.k}"]
+        if self.act != "act6" and not self.a.no_checkpoint and CKPT.exists():
+            ov.append(f"init.model_path={json.dumps(CKPT.as_posix())}")  # start from the prepared model
         return ov + self.a.extra
+
+    def checkpoint_note(self) -> None:
+        if self.a.no_checkpoint:
+            say(dim("starting from the seeded init (--no-checkpoint)"))
+        elif CKPT.exists():
+            say(dim(f"starting from the prepared checkpoint {CKPT} (init.model_path)"))
+        else:
+            say(yellow(f"no checkpoint at {CKPT}: accuracy starts near 10%. Run  demo.py prepare  once."))
 
     def pause(self, msg: str) -> None:
         if self.a.no_pause or not sys.stdin.isatty():
@@ -255,13 +287,16 @@ class Demo:
             pass
 
     # ---- dashboard
-    def start_dashboard(self, config: Path, replicas: int | None, limits: list[str] | None = None) -> None:
+    def start_dashboard(self, config: Path, replicas: int | None, limits: list[str] | None = None,
+                        overrides: list[str] | None = None) -> None:
         if self.a.no_dashboard:
             return
         dp, op = free_port(self.a.dash_port), 0
         op = free_port(self.a.obs_port if self.a.obs_port != dp else dp + 1)
         cmd = [PY, "-u", "-m", "dfl.obs.dashboard", "--listen", f"127.0.0.1:{dp}", "--ingest", f"127.0.0.1:{op}",
                "--config", str(config), "--k", str(self.k)]
+        for o in overrides or []:  # the run's own overrides: the attacker overlay needs clients.n, seed, attack
+            cmd += ["--override", o]
         if replicas:
             cmd += ["--replicas", str(replicas)]
         for lim in limits or []:
@@ -402,7 +437,8 @@ class Demo:
             "finished": time.time(), "report": "\n".join(self.report)}, indent=1), encoding="utf-8")
         for d in self.run_dirs[-1:]:
             say(f"\nrun directory: {bold(str(d))}")
-            say(dim(f"replay it any time: python -m dfl.obs.dashboard --replay \"{d}\" --speed 5 --replicas {self.replicas}"))
+            say(dim(f"replay it any time: python -m dfl.obs.dashboard --replay \"{d}\" --speed 5 "
+                    f"--replicas {self.replicas}"))
         if self.dash is not None:
             if self.a.hold > 0:
                 say(f"dashboard stays up for {self.a.hold:.0f} s at {self.dash_url} ...")
@@ -415,12 +451,14 @@ class Demo:
     def act1(self) -> int:
         cfg = CFG / "plain.yaml"
         banner(f"{TITLES['act1']}  (rounds={self.rounds}, clients={self.clients}, K={self.k}, seed={self.a.seed})")
+        self.checkpoint_note()
         self.start_dashboard(cfg, self.replicas)
         self.pause("Talking point: same config, same seed. First the in-process emulation (the reference)")
         emu = self.emulate(cfg, "demo_a1_emulation", push=False, quiet=False, match_client_threads=True)
         if emu is None:
             return 2
-        self.pause("Now the same experiment as 3 Raft replicas + 2 blob nodes + clients, every link through a chaos proxy")
+        self.pause("Now the same experiment as 3 Raft replicas + 2 blob nodes + clients, "
+                   "every link through a chaos proxy")
         dep = self.deploy(cfg, "demo_a1_deploy")
         if dep is None:
             return 2
@@ -435,10 +473,12 @@ class Demo:
 
     def act2(self) -> int:
         cfg = CFG / "plain.yaml"
-        banner(f"{TITLES['act2']}  (rounds={self.rounds}, clients={self.clients}, K={self.k}, {self.replicas} replicas)")
+        banner(f"{TITLES['act2']}  (rounds={self.rounds}, clients={self.clients}, K={self.k}, "
+               f"{self.replicas} replicas)")
         self.start_dashboard(cfg, self.replicas, ["leaderless_s=20"])
         self.pause("Talking point: failpoint kills leader in round 1 (after_open), SIGKILL at round 2, "
-                   "failpoints in rounds 3 (collecting) and 5 (after_committed). Watch term and leader on the dashboard")
+                   "failpoints in rounds 3 (collecting) and 5 (after_committed). "
+                   "Watch term and leader on the dashboard")
         dep = self.deploy(cfg, "demo_a2_leader", CHAOS / "demo_leader_phases.yaml", restart_after=3.0)
         if dep is None:
             return 2
@@ -450,6 +490,12 @@ class Demo:
         cfg = CFG / "secagg.yaml"
         banner(f"{TITLES['act3']}  (rounds={self.rounds}, clients={self.clients}, K={self.k})")
         self.start_dashboard(cfg, self.replicas, ["leaderless_s=20"])
+        fig = ROOT / "figures" / "e9_inversion.png"
+        if fig.exists():
+            say(f"opener: {bold(str(fig))}")
+        self.pause("Opener (figures/e9_inversion.png, E9): the server is the threat. A plain FedSGD update "
+                   "inverts back to the digit, a DP-noised one to noise, and even a SecAgg sum leaks at one SGD step "
+                   "from init. So the server must only ever see sums")
         self.pause("Talking point: client 2 dies after sharing keys in round 1; the leader exits right after sending "
                    "the unmask requests; the new leader asks again from committed state")
         dep = self.deploy(cfg, "demo_a3_secagg", CHAOS / "demo_secagg_failover.yaml")
@@ -467,6 +513,8 @@ class Demo:
         return self.finish(ok)
 
     def act4(self) -> int:
+        if self.a.deployed:
+            return self.act4_deployed()
         cfg = CFG / "byz.yaml"
         groups = [int(x) for x in re.split(r"[ ,]+", self.a.groups.strip()) if x]
         defenses = [x for x in re.split(r"[ ,]+", self.a.defenses.strip()) if x]
@@ -505,6 +553,66 @@ class Demo:
         return self.finish(self.banner(ok, "ASR FLIPS AS PREDICTED" if ok else "NOT GREEN: pattern not reproduced "
                                                                                "(short run? raise --rounds)"))
 
+    def act4_deployed(self) -> int:
+        """Act 4 as two deployments: FedAvg, then the median across SecAgg groups of 2. The attackers are
+        client processes; the scenario's `byzantine` event compiles into attack.* for every process."""
+        from dfl.chaos.scenario import compile_attack, load
+
+        cfg, scen = CFG / "byz_deploy.yaml", CHAOS / "demo_byzantine.yaml"
+        attack = compile_attack(load(scen))
+        banner(f"{TITLES['act4']} (deployed)  (rounds={self.rounds}, clients={self.clients}, K={self.k}, "
+               f"{attack['name']} from round {attack['start_round']})")
+        self.checkpoint_note()
+        runs = [("fedavg", ["aggregation.aggregator=fedavg"]),
+                ("median_g2", ["aggregation.aggregator=median", "secagg.enabled=true", "secagg.group_size=2"])]
+        results = []
+        for label, ov in runs:
+            name = f"demo_a4d_{label}"
+            dash_ov = [*self.overrides(name), *ov, f"attack={json.dumps(attack)}"]
+            self.start_dashboard(cfg, self.replicas, ["leaderless_s=30"], dash_ov)
+            who = (f"clients {attack['clients']}" if attack.get("clients")
+                   else f"{attack['fraction']:.0%} of the clients")
+            self.pause(f"FedAvg: {who} turn into backdoor attackers at round {attack['start_round']}. Watch the purple "
+                       "ASR line and the marked clients on the dashboard" if label == "fedavg" else
+                       "Same attack, same seed, now the coordinate median across SecAgg groups of 2")
+            self.a.extra, extra = [*self.a.extra, *ov], self.a.extra
+            try:
+                dep = self.deploy(cfg, name, scen)
+            finally:
+                self.a.extra = extra
+            if dep is None:
+                return 2
+            m = jsonl(dep / "metrics.jsonl")
+            asr = [x["asr"] for x in m if x.get("asr") is not None]
+            acc = [x["test_acc"] for x in m if x.get("test_acc") is not None]
+            results.append((label, asr[-1] if asr else float("nan"), acc[-1] if acc else float("nan"), dep))
+            if label == "fedavg":
+                self.stop_dashboard()
+        self.out(bold("\nBackdoor attack success rate (ASR) and clean accuracy, last round:"))
+        for label, asr, acc, _ in results:
+            self.out(f"  {label:<10} clean acc {acc:6.3f}   ASR {asr:6.1%}")
+        (_, a_avg, _, _), (_, a_med, _, dep) = results
+        rows = [("asr", a_med < a_avg - 0.1, f"grouped median cuts ASR: {a_avg:.1%} (FedAvg) -> {a_med:.1%}")]
+        return self.finish(self.verdict(dep, ["C1", "C2", "C4"], rows))
+
+    def act6(self) -> int:
+        """Optional: deployed FedLoRA (E10) through Raft and the blob store, then a prompt before / after."""
+        cfg = ROOT / "experiments" / "e10" / ("deploy_smoke.yaml" if self.a.smoke else "deploy.yaml")
+        if self.a.smoke:  # the smoke config has two synthetic text domains: one per client
+            self.clients = self.k = min(self.clients, 2)
+        banner(f"{TITLES['act6']}  (rounds={self.rounds}, clients={self.clients}, {cfg.name})")
+        self.start_dashboard(cfg, self.replicas, ["leaderless_s=120"])
+        self.pause("Talking point: clients ship LoRA adapters (about 1.6 MB) instead of the model (2 GB); one GPU is "
+                   "shared by taking turns under a file lock; the coordinators never load the LLM")
+        dep = self.deploy(cfg, "demo_a6_fedlora")
+        if dep is None:
+            return 2
+        try:
+            prompts_before_after(dep)
+        except Exception as e:  # missing transformers / model cache: the run itself still counts
+            say(yellow(f"(prompt comparison skipped: {type(e).__name__}: {e})"))
+        return self.finish(self.verdict(dep, ["C1", "C2", "C4"]))
+
     def act5(self) -> int:
         cfg = CFG / "plain.yaml"
         banner(f"{TITLES['act5']}  (rounds={self.rounds}, clients={self.clients}, K={self.k}, 3 hosts)")
@@ -517,6 +625,61 @@ class Demo:
         self.out(bold("\nWhat happened:"))
         self.out(story(dep))
         return self.finish(self.verdict(dep, ["C1", "C2", "C4", "C5", "C6"]))
+
+
+def prompts_before_after(run_dir: Path, n_tokens: int = 50) -> None:
+    """Act 6 finale: one prompt per domain, answered by the base model and by the federated adapter."""
+    import torch
+    import yaml
+
+    from dfl.common.serialize import bytes_to_vector
+    from dfl.fedlora.lora import LoRATrainer
+    from dfl.fedlora.run_flat import complete, prompt_for
+    from dfl.workloads import fedlora_settings
+
+    cfg = yaml.safe_load((run_dir / "config.yaml").read_text())
+    blob_id = run_meta(run_dir).get("final_model_blob")
+    blob = None
+    for b in sorted((run_dir / "blobs").glob("b*")) if blob_id else []:
+        f = next(iter(b.rglob(blob_id)), None)
+        if f is not None:
+            blob = bytes_to_vector(f.read_bytes())
+            break
+    if blob is None:
+        say(dim("(no final adapter blob found in the run directory)"))
+        return
+    from transformers import AutoTokenizer
+
+    fl = fedlora_settings(cfg)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    seed = int(cfg["seed"])
+    tr = LoRATrainer(fl, device, seed)
+    tok = AutoTokenizer.from_pretrained(fl["model"])
+    for dom in [d for d in fl["domains"] if not str(d).startswith("synthetic")][:2] or fl["domains"][:1]:
+        tr.load(tr.init_model(seed) * 0)  # zero adapter = the base model
+        before = complete(tr.model, tok, prompt_for(dom), device, n_tokens)
+        tr.load(blob)
+        after = complete(tr.model, tok, prompt_for(dom), device, n_tokens)
+        say(f"\n--- {dom} ---\nprompt: {prompt_for(dom)!r}\nbase model:       {before.strip()!r}\n"
+            f"after federation: {after.strip()!r}")
+
+
+def prepare(a: argparse.Namespace) -> int:
+    """The checkpoint every act starts from: a few emulated FedAvg rounds of the demo model."""
+    banner(f"prepare: train the demo model for {a.prepare_rounds} rounds -> {CKPT}")
+    cmd = [PY, "-u", "-m", "dfl.emulation.run", "--config", str(CFG / "plain.yaml"), "--quiet", "name=demo_ckpt",
+           f"seed={a.seed}", f"rounds={a.prepare_rounds}", "clients.n=5", "train.max_local_steps=200"]
+    say(dim("$ " + " ".join(cmd[1:])))
+    code, text = stream(cmd, dict(os.environ, PYTHONUNBUFFERED="1"), DEMO / "prepare.log")
+    m = re.findall(r"-> (.+)\s*$", text, re.M)
+    if code != 0 or not m or not (Path(m[-1].strip()) / "final_model.safetensors").exists():
+        say(red(f"prepare failed (exit {code}); log: {DEMO / 'prepare.log'}"))
+        return 2
+    CKPT.parent.mkdir(parents=True, exist_ok=True)
+    shutil.copy(Path(m[-1].strip()) / "final_model.safetensors", CKPT)
+    meta = run_meta(Path(m[-1].strip()))
+    say(green(f"checkpoint {CKPT}  (test accuracy {meta.get('final_test_acc')})"))
+    return 0
 
 
 def byz_table(results: list[tuple[str, int, Path]], f: float, n: int) -> tuple[str, bool, list]:
@@ -546,7 +709,8 @@ def byz_table(results: list[tuple[str, int, Path]], f: float, n: int) -> tuple[s
         high = [r for r in robust if r["g"] == gmax and gmax > 1]
         for r in low:
             good = r["asr"] < ref["asr"] - 0.1
-            checks.append((r["defense"], good, f"{r['defense']} at g=1 cuts ASR: {ref['asr']:.1%} (FedAvg) -> {r['asr']:.1%}"))
+            checks.append((r["defense"], good,
+                           f"{r['defense']} at g=1 cuts ASR: {ref['asr']:.1%} (FedAvg) -> {r['asr']:.1%}"))
         for r in high:
             lo = next((x for x in low if x["defense"] == r["defense"]), None)
             good = lo is not None and r["asr"] > lo["asr"] + 0.1
@@ -570,20 +734,21 @@ def record(act: str, a: argparse.Namespace) -> int:
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
     dirs = [Path(x) for x in last["run_dirs"]]
-    for src in dirs[-1:] if act != "act4" else dirs:
-        shutil.copytree(src, dest / src.name, ignore=shutil.ignore_patterns("*.safetensors") if act == "act4" else None)
+    emulated = act == "act4" and not a.deployed
+    for src in dirs[-1:] if not emulated else dirs:
+        shutil.copytree(src, dest / src.name, ignore=shutil.ignore_patterns("*.safetensors") if emulated else None)
     (dest / "report.txt").write_text(last["report"], encoding="utf-8")
-    meta = {"act": act, "ok": last["ok"], "replicas": last["replicas"], "k": last["k"],
+    meta = {"act": act, "ok": last["ok"], "replicas": last["replicas"], "k": last["k"], "emulated": emulated,
             "run": dirs[-1].name if dirs else None, "recorded": time.strftime("%Y-%m-%d %H:%M:%S")}
     (dest / "backup.json").write_text(json.dumps(meta, indent=1))
     say(f"\nbackup saved: {bold(str(dest))}  (green run: {last['ok']})")
-    if act != "act4" and dirs:
+    if not emulated and dirs:
         say("verifying the replay headlessly (python -m dfl.obs.collector --replay ...) ...")
         r = subprocess.run([PY, "-m", "dfl.obs.collector", "--replay", str(dest / dirs[-1].name), "--replicas",
                             str(last["replicas"]), "--k", str(last["k"])], cwd=ROOT, capture_output=True, text=True)
         tail = (r.stdout or r.stderr).strip().splitlines()[-12:]
         say("\n".join("  " + x for x in tail))
-        say((green("replay OK") if r.returncode == 0 else red(f"replay exit code {r.returncode}")))
+        say(green("replay OK") if r.returncode == 0 else red(f"replay exit code {r.returncode}"))
     return code
 
 
@@ -595,7 +760,7 @@ def replay(act: str, a: argparse.Namespace) -> int:
     meta = json.loads((dest / "backup.json").read_text())
     banner(f"REPLAY of the recorded backup of {TITLES[act]} (recorded {meta['recorded']})", yellow)
     say((dest / "report.txt").read_text(encoding="utf-8"))
-    if act == "act4" or not meta.get("run"):
+    if meta.get("emulated", act == "act4") or not meta.get("run"):
         return 0
     dp = free_port(a.dash_port)
     url = f"http://127.0.0.1:{dp}/"
@@ -623,8 +788,8 @@ def replay(act: str, a: argparse.Namespace) -> int:
 def parse(argv: list[str]) -> argparse.Namespace:
     env = os.environ.get
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("what", choices=["act1", "act2", "act3", "act4", "act5", "all", "record", "replay"])
-    ap.add_argument("which", nargs="?", help="record / replay: act1..act5 or 1..5")
+    ap.add_argument("what", choices=["prepare", *TITLES, "all", "record", "replay"])
+    ap.add_argument("which", nargs="?", help="record / replay: act1..act6 or 1..6")
     ap.add_argument("--profile", choices=list(SIZES), default=env("DEMO_PROFILE", "laptop"))
     ap.add_argument("--rounds", type=int, default=int(env("DEMO_ROUNDS", "0")), help="0: the profile's default")
     ap.add_argument("--clients", type=int, default=int(env("DEMO_CLIENTS", "0")))
@@ -644,6 +809,12 @@ def parse(argv: list[str]) -> argparse.Namespace:
     ap.add_argument("--defenses", default=env("DEMO_DEFENSES", "median"), help="act 4: median and/or trimmed")
     ap.add_argument("--fraction-attack", default="0.2", help="act 4: attacker fraction, for the poisoned-group column")
     ap.add_argument("--secagg-tests", action="store_true", help="act 3: finish with the SecAgg unit tests (C8)")
+    ap.add_argument("--deployed", action="store_true", default=env("DEMO_ACT4_DEPLOYED") == "1",
+                    help="act 4: deployed Byzantine clients (FedAvg vs grouped median, ASR on the dashboard)")
+    ap.add_argument("--smoke", action="store_true", help="act 6: the offline tiny model (experiments/e10/deploy_smoke)")
+    ap.add_argument("--no-checkpoint", action="store_true", default=env("DEMO_NO_CHECKPOINT") == "1",
+                    help="start from the seeded init, not the prepared checkpoint")
+    ap.add_argument("--prepare-rounds", type=int, default=5, help="prepare: emulated rounds for the checkpoint")
     ap.add_argument("--speed", type=float, default=5.0, help="replay speed-up")
     ap.add_argument("--extra", nargs="*", default=env("DEMO_EXTRA", "").split(),
                     help="more key=value config overrides, appended last")
@@ -657,11 +828,13 @@ def parse(argv: list[str]) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     a = parse(sys.argv[1:] if argv is None else argv)
     DEMO.mkdir(parents=True, exist_ok=True)
+    if a.what == "prepare":
+        return prepare(a)
     if a.what in ("record", "replay"):
         if a.which not in TITLES:
-            raise SystemExit(f"{a.what} needs an act: act1..act5")
+            raise SystemExit(f"{a.what} needs an act: act1..act6")
         return (record if a.what == "record" else replay)(a.which, a)
-    acts = list(TITLES) if a.what == "all" else [a.what]
+    acts = ACTS if a.what == "all" else [a.what]
     worst = 0
     for act in acts:
         d = Demo(act, a)

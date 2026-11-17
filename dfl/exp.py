@@ -7,7 +7,8 @@
 
 The registry maps every experiment to variants (mnist, cifar, femnist, ...), each a list of steps with
 a runner kind (emulation grid, gossip grid, unlearning, centralized baseline, deployment driver,
-SecAgg benchmark, gradient inversion, FedLoRA, SWIM / Raft simulators) and the analysis scripts to run
+SecAgg benchmark, gradient inversion, shadow-model MIA, FedLoRA (PEFT sweep, flat adapters, deployed),
+SWIM / Raft simulators) and the analysis scripts to run
 afterwards. `--dry-run` lists every run without starting anything. `--backend slurm` prints the sbatch
 commands (array jobs: one task per grid shard, per FedLoRA entry, per benchmark size) instead of running;
 `--out` also writes them to a file. Grids resume (finished runs are skipped) and shard
@@ -31,8 +32,9 @@ REGISTRY = ROOT / "experiments" / "registry.yaml"
 DERIVED = ROOT / "runs" / "_exp"  # grids rewritten with --seeds, for runners that cannot take it
 
 GRID_RUNNER = {"grid": "emulation", "gossip": "gossip", "unlearning": "unlearning"}  # kinds executed by dfl.grid
-KINDS = (*GRID_RUNNER, "configs", "centralized", "fedlora", "deploy", "deploy_chaos", "secagg_bench",
-         "inversion", "swim_sim", "raft_sim")
+KINDS = (*GRID_RUNNER, "configs", "centralized", "fedlora", "fedlora_deploy", "deploy", "deploy_chaos",
+         "secagg_bench", "inversion", "shadow", "swim_sim", "raft_sim")
+FEDLORA_RUNNERS = {"peft": "dfl.fedlora.run", "flat": "dfl.fedlora.run_flat"}  # fedlora step `runner:`
 SHARDS = {"gpu": 2, "cpu": 8}  # default array size: two GPUs, a handful of CPU nodes
 SBATCH_SCRIPTS = "scripts/slurm"
 
@@ -113,15 +115,21 @@ def step_runs(step: dict[str, Any], seeds: list[int] | None, default_seeds: list
         return [f"{n} seed={s}" for n, s in _grid_entries(step["grid"], seeds, only)]
     if kind == "fedlora":
         return [f"{step['config']}"]
+    if kind == "fedlora_deploy":
+        return [f"deploy {step['config']}", f"emulated twin {step['config']}"]
     if kind == "configs":
         return [f"{Path(c).stem} seed={s}" for c in step["configs"] for s in sd]
     if kind == "centralized":
         return [f"{Path(step['config']).stem} seed={s}" for s in sd]
     if kind == "inversion":
         return [f"inversion seed={s}" for s in sd]
+    if kind == "shadow":
+        return [f"shadow-model MIA on {step['prefix']}_*"]
     if kind == "deploy":
         if step["driver"] == "e0":
             return [f"e0 seed={s}" for s in sd]
+        if step["driver"] == "e11":
+            return [f"e11dep_{m}_s{s}" for s in sd for m in ("sync", "async")]
         from dfl.deploy.experiments import PHASES
 
         trials = len(seeds) if seeds else int(step.get("trials", 5))
@@ -184,13 +192,20 @@ def step_commands(step: dict[str, Any], exp: str, variant: str, seeds: list[int]
                  *overrides] for s in sd]
     if kind == "inversion":
         return [[*py, "-m", "dfl.privacy.inversion", f"seed={s}", *overrides] for s in sd]
+    if kind == "shadow":
+        return [[*py, "-m", "dfl.privacy.shadow", "--prefix", step["prefix"], *step.get("args", [])]]
     if kind == "fedlora":
+        mod = FEDLORA_RUNNERS[step.get("runner", "peft")]
         if "grid" in step:
-            return [[*py, "-m", "dfl.fedlora.run", "--grid", _grid_for(step, seeds, materialize)]]
-        return [[*py, "-m", "dfl.fedlora.run", "--config", step["config"], *overrides]]
+            return [[*py, "-m", mod, "--grid", _grid_for(step, seeds, materialize)]]
+        return [[*py, "-m", mod, "--config", step["config"], *overrides]]
+    if kind == "fedlora_deploy":  # the deployed run, then its emulated twin (bit-identity check in analysis)
+        return [[*py, "-m", "dfl.deploy.local", "--config", step["config"], "--replicas", "3", "--timeout",
+                 str(step.get("timeout", 21600)), *overrides],
+                [*py, "-m", "dfl.fedlora.run_flat", "--config", step["config"], *overrides]]
     if kind == "deploy":
-        if step["driver"] == "e0":
-            return [[*py, "-m", "dfl.deploy.experiments", "e0", "--seeds", *map(str, sd)]]
+        if step["driver"] in ("e0", "e11"):
+            return [[*py, "-m", "dfl.deploy.experiments", step["driver"], "--seeds", *map(str, sd)]]
         trials = len(seeds) if seeds else int(step.get("trials", 5))
         return [[*py, "-m", "dfl.deploy.experiments", "e5", "--trials", str(trials),
                  "--modes", *step.get("modes", ["plain", "secagg"])]]
@@ -226,10 +241,17 @@ def step_sbatch(step: dict[str, Any], exp: str, variant: str, hardware: str, see
         lines.append(shlex.join(["sbatch", f"--array=0-{n - 1}", job, *gres, f"{S}/array_grid.sbatch",
                                  step["grid"], *extra]))
         return lines
+    if kind == "fedlora_deploy":
+        lines.append(f"python -m dfl.fedlora.run_flat --config {step['config']} --prefetch   # on the LOGIN node "
+                     "(HF_HOME set), compute nodes are offline")
+        lines.append(shlex.join(["sbatch", "--export=ALL,E10_MODE=deploy", job, f"{S}/e10_gpu.sbatch", step["config"],
+                                 *overrides]))
+        return lines
     if kind == "fedlora":
+        mod = FEDLORA_RUNNERS[step.get("runner", "peft")]
         if "grid" in step:
             grid = _grid_for(step, seeds, materialize=True)
-            lines.append(f"python -m dfl.fedlora.run --grid {grid} --prefetch   # on the LOGIN node (HF_HOME set), "
+            lines.append(f"python -m {mod} --grid {grid} --prefetch   # on the LOGIN node (HF_HOME set), "
                          "compute nodes are offline")
             n = len(step_runs(step, seeds, default_seeds, only))
             lines.append(shlex.join(["sbatch", f"--array=0-{n - 1}%{n_shards}", job, f"{S}/e10_gpu.sbatch", grid]))
@@ -256,8 +278,10 @@ def step_sbatch(step: dict[str, Any], exp: str, variant: str, hardware: str, see
         return lines
     # everything else: one job per command
     cpu = ["--cpus-per-task=16", "--time=24:00:00"] if kind in ("deploy", "swim_sim") else []
+    # the shadow attack reads the grid's final models: start it once every earlier job of this name is done
+    dep = ["--dependency=singleton"] if kind == "shadow" else []
     for cmd in step_commands(step, exp, variant, seeds, default_seeds, only, overrides, slurm=True):
-        lines.append(shlex.join(["sbatch", job, *gres, *cpu, "--wrap", shlex.join(cmd)]))
+        lines.append(shlex.join(["sbatch", job, *gres, *cpu, *dep, "--wrap", shlex.join(cmd)]))
     return lines
 
 

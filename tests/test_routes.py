@@ -29,6 +29,28 @@ def test_mapping_file(monkeypatch, tmp_path):
     assert routes.resolve("h2:7100") == "h2:7100"  # unrouted: identity
 
 
+def test_inline_json(monkeypatch):
+    monkeypatch.setenv(routes.ENV, json.dumps({"h1:7000": "127.0.0.1:31000"}))
+    assert routes.resolve("h1:7000") == "127.0.0.1:31000"
+    assert routes.resolve("h2:7100") == "h2:7100"
+    monkeypatch.setenv(routes.ENV, '{"h1:7000": "127.0.0.1:32000"}')  # env change is picked up
+    assert routes.resolve("h1:7000") == "127.0.0.1:32000"
+
+
+def test_bad_inline_json(monkeypatch):
+    monkeypatch.setenv(routes.ENV, "{not json")
+    with pytest.raises(ValueError):  # json.JSONDecodeError is a ValueError
+        routes.resolve("h1:7000")
+
+
+def test_common_routes_shim(monkeypatch):
+    from dfl.common.routes import route
+
+    monkeypatch.setenv(routes.ENV, json.dumps({"a:1": "b:2"}))
+    assert route("a:1") == "b:2"
+    assert route("c:3") == "c:3"
+
+
 def test_cached_until_reload(monkeypatch, tmp_path):
     f = tmp_path / "routes.json"
     f.write_text(json.dumps({"h1:7000": "127.0.0.1:31000"}))

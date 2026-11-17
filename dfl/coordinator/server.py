@@ -17,7 +17,19 @@ leader exit abruptly at an exact point of an exact round, once per run. Before
 exiting, the leader commits a ChaosMark, so every replica knows it has fired and
 no later leader fires it again. They drive experiment E5. Points, in round
 order: before_open, after_open, keys (SecAgg), collecting, after_deadline,
-unmasking (SecAgg), after_aggregated, after_committed.
+unmasking (SecAgg), after_aggregated, after_committed. Every point also emits a `phase` event
+(armed or not), which the chaos engine's `at_phase` trigger and the dashboard wait for.
+
+Async FedBuff (config `async.enabled`): every live client is in every round's cohort and trains
+back to back; a round closes once `async.buffer` updates are in (later ones are REJECTED_LATE,
+"buffer full", and go to the next round) or after `async.max_wait_s`. Each update carries the
+round it was trained from (`base_round`, logged with the accept); the leader, not the client,
+scales it by s(tau) = (1 + tau)^-staleness_exponent with tau the rounds committed since then, so
+an honest base round cannot be paired with a skipped discount and every replica recomputes the
+same aggregate. The base round itself is the client's claim, bounded by the open round.
+
+Workloads (`workload: vision | fedlora`, dfl.workloads) choose the trainer and test set; a
+Byzantine deployment (`attack.*`) adds the backdoor success rate (`asr`) to the metrics rows.
 """
 
 from __future__ import annotations
@@ -39,20 +51,18 @@ import grpc
 from dfl.blobstore.pool import BlobPool, BlobUnavailable
 from dfl.common.hashing import tensor_hash
 from dfl.common.seeds import rng, set_global_determinism
-from dfl.common.serialize import bytes_to_vector, vector_to_bytes
+from dfl.common.serialize import bytes_to_vector, load_vector, vector_to_bytes
 from dfl.config import config_hash, load_config
 from dfl.coordinator import secagg_leader
 from dfl.coordinator.log import CommandRejected, LocalLog, NotLeader, ProposeTimeout, ReplicatedLog
 from dfl.coordinator.secagg_leader import SecAggLeaderMixin, secagg_groups_for
 from dfl.coordinator.state import Accepted, Phase, RoundState, accepted_set_hash
 from dfl.core.round_policy import DeadlinePolicy, cohort_size, round_arrivals
-from dfl.data.datasets import load_dataset
-from dfl.data.split import split_for_run
 from dfl.interfaces import ClientInfo, RoundContext, WeightedInput
 from dfl.obs import emit
 from dfl.plugins.aggregators import build_aggregator
+from dfl.plugins.attacks import build_attack, malicious_indices, triggered_test_set
 from dfl.plugins.selectors import SELECTORS
-from dfl.plugins.trainers.sgd import SGDTrainer
 from dfl.proto import fl_pb2 as pb
 from dfl.proto import fl_pb2_grpc as rpc
 from dfl.runs import Run
@@ -114,12 +124,27 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         self.cum_bytes = 0
         self.attempts = 0
         self.ready_term = -1  # term in which this replica finished wait_ready and drives rounds
+        self.lead_started = time.monotonic()  # when this replica last started driving rounds
+        self.async_mode = bool(cfg["async"]["enabled"])
+        self.buffer = int(cfg["async"]["buffer"])
 
         set_global_determinism(self.seed)
-        self.ds = load_dataset(cfg["dataset"]["name"])
-        self.split_digest = split_for_run(cfg, self.ds.y_train.numpy()).digest()
-        self.trainer = SGDTrainer(cfg["train"], self.ds.input_shape[0], self.ds.num_classes,
-                                  self.dcfg["coordinator_device"])
+        from dfl.workloads import server_workload  # its fedlora imports are lazy: vision needs none
+
+        self.trainer, self.x_test, self.y_test, self.split_digest = server_workload(cfg)
+        self.asr_set = self._asr_set()
+
+    def _asr_set(self):
+        """Triggered test images labelled with the backdoor target, when a backdoor runs (else None)."""
+        cfg = self.cfg
+        n = int(cfg["clients"]["n"])
+        bad = malicious_indices(cfg["attack"], n, self.seed)
+        if self.x_test is None or not bad:
+            return None
+        attack = build_attack(cfg["attack"], n, len(bad), int(self.y_test.max()) + 1)
+        if attack is None or not hasattr(attack, "target"):
+            return None
+        return triggered_test_set(self.x_test, self.y_test, attack, float(self.x_test.max()))
 
     # ================================================================== helpers
     @property
@@ -162,6 +187,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         that cannot commit it (no longer leader) does not fire."""
         if isinstance(round_id, str):  # tolerate the old (point, round_id) argument order
             round_id, point = point, round_id
+        self._event("phase", round_id=int(round_id), point=point)  # chaos `at_phase` and the dashboard
         key = (int(round_id), point)
         if key not in self.failpoints or key in self.sm.fired:
             return
@@ -272,6 +298,12 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
                 if track:
                     track.late.add(f"{req.client_id}@{req.fence.round_id}")
                 return ack(pb.REJECTED_LATE, "round closed or deadline passed")
+            if self.async_mode and len(r.accepted) >= self.buffer and req.client_id not in r.accepted:
+                # The buffer is full: the leader may already be closing the round, so a later
+                # update would be logged but not aggregated. The client offers it to the next round.
+                if track:
+                    track.late.add(f"{req.client_id}@{req.fence.round_id}")
+                return ack(pb.REJECTED_LATE, "buffer full; submit to the next round")
             if req.client_id not in r.cohort:
                 return ack(pb.REJECTED_NOT_IN_COHORT)
             if r.secagg:
@@ -283,13 +315,16 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
                 if prev.update_hash == req.update_hash:
                     return ack(pb.DUPLICATE)
                 return ack(pb.REJECTED_CONFLICT, "different update already accepted this round")
+            if self.async_mode and req.base_round > r.round_id:  # trained on a model not yet published
+                return ack(pb.REJECTED_CONFLICT, f"base round {req.base_round} > open round {r.round_id}")
             expected_w = self._expected_weight(req.n_samples, r.secagg)
             if abs(req.weight - expected_w) > 1e-9:
                 return ack(pb.REJECTED_CONFLICT, f"weight {req.weight} != policy {expected_w}")
             try:
                 await self._propose(accept=pb.UpdateAccepted(
                     round_id=r.round_id, client_id=req.client_id, update_hash=req.update_hash,
-                    n_samples=req.n_samples, weight=req.weight, arrival_ms=int(time.time() * 1000)))
+                    n_samples=req.n_samples, weight=req.weight, arrival_ms=int(time.time() * 1000),
+                    base_round=req.base_round if self.async_mode else 0))
             except NotLeader:
                 return pb.SubmitAck(ack=self._not_leader())
             except ProposeTimeout:  # outcome unknown: the client keeps it and resubmits (DUPLICATE if it landed)
@@ -300,7 +335,9 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             await self._failpoint(r.round_id, "collecting")
             if track:
                 track.arrivals[req.client_id] = time.monotonic() - track.opened_at
-                if self.dcfg["early_close"] and len(r.accepted) == len(self._expected_inputs(r)):
+                if self.async_mode and len(r.accepted) >= self.buffer:  # the buffer is full
+                    track.all_in.set()
+                elif self.dcfg["early_close"] and len(r.accepted) == len(self._expected_inputs(r)):
                     track.all_in.set()
             return ack(pb.ACCEPTED)
 
@@ -323,9 +360,11 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
 
     def _expected_weight(self, n_samples: int, secagg: bool) -> float:
         """The aggregation weight a client must report. Under SecAgg it is scaled to <= 1 so
-        that w * delta stays inside the fixed-point range of a masked group sum."""
-        w = float(n_samples) if self.cfg["aggregation"]["weighting"] == "samples" else 1.0
-        return w / float(self.cfg["secagg"]["weight_ref"]) if secagg else w
+        that w * delta stays inside the fixed-point range of a masked group sum. One expression,
+        shared with the clients and run_flat (dfl.workloads), so the floats agree exactly."""
+        from dfl.workloads import expected_weight
+
+        return expected_weight(self.cfg, n_samples, secagg)
 
     @staticmethod
     def _expected_inputs(r: RoundState) -> set[str]:
@@ -356,9 +395,10 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
                 await self.rlog.wait_ready()  # B3: see every entry earlier leaders committed
                 self.ready_term = self.rlog.term
                 self._event("became_leader", committed=self.sm.committed_rounds)
+                self.lead_started = time.monotonic()
                 log.info("%s is leader (term %d), committed %d", self.node_id, self.rlog.term,
                          self.sm.committed_rounds)
-                await self._drive()
+                await self._drive_while_leader()
             except NotLeader:
                 self._event("lost_leadership")
                 log.warning("%s lost leadership", self.node_id)
@@ -396,6 +436,50 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             if leader and leader != self.node_id:
                 return
             await asyncio.sleep(0.05)
+
+    async def _drive_while_leader(self) -> None:
+        """Drive rounds, but stop the moment this replica stops serving (deposed, or re-elected in a
+        newer term it has not caught up with). Otherwise a deposed leader would sit in a collection
+        window until its next proposal fails, still answering clients while the new leader waits for
+        them. Cancelling is safe: the round's state is in the log and the next leader resumes it."""
+        drive = asyncio.create_task(self._drive())
+
+        async def watch() -> None:
+            while self.serving:
+                await asyncio.sleep(0.05)
+
+        watcher = asyncio.create_task(watch())
+        try:
+            done, _ = await asyncio.wait({drive, watcher}, return_when=asyncio.FIRST_COMPLETED)
+        except asyncio.CancelledError:
+            drive.cancel()
+            watcher.cancel()
+            raise
+        if drive in done:
+            watcher.cancel()
+            drive.result()  # re-raises NotLeader, ProposeTimeout, CommandRejected, ...
+            return
+        drive.cancel()
+        with contextlib.suppress(asyncio.CancelledError, NotLeader, ProposeTimeout, CommandRejected):
+            await drive
+        raise NotLeader(self.rlog.leader_hint)
+
+    async def _await_rejoin(self) -> None:
+        """Clients learn of a new leader only when their stream to the old one breaks, and re-join
+        a little later. Early in a leader's tenure (up to 2 * dead_after_s after it started driving),
+        wait for the clients that contributed to the last committed round, so a leader change by
+        itself neither shrinks nor empties the next cohort."""
+        done = [r for r in self.sm.rounds.values() if r.phase == Phase.COMMITTED]
+        if not done:
+            return
+        expected = set(max(done, key=lambda r: r.round_id).accepted)
+        dead_after = float(self.dcfg["dead_after_s"])
+        end = self.lead_started + 2 * dead_after
+        while time.monotonic() < end:
+            now = time.monotonic()
+            if expected <= {c.client_id for c in self.clients.values() if now - c.last_seen < dead_after}:
+                return
+            await asyncio.sleep(0.1)
 
     async def _await_clients(self) -> None:
         fresh = not self.sm.rounds  # no round opened yet: the run is just starting
@@ -441,7 +525,11 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         if self.sm.model_hash:
             return bytes_to_vector(await asyncio.to_thread(self.blobs.get, self.sm.model_hash)), \
                 self.sm.model_hash
-        model = self.trainer.init_model(self.seed).cpu()  # deterministic: any leader gets the same
+        init = (self.cfg.get("init") or {}).get("model_path")
+        if init:  # a pre-trained checkpoint (the demo acts start from one); same file on every replica
+            model = (await asyncio.to_thread(load_vector, init)).cpu()
+        else:
+            model = self.trainer.init_model(self.seed).cpu()  # deterministic: any leader gets the same
         base_hash, _ = await asyncio.to_thread(self.blobs.put, vector_to_bytes(model), "model")
         return model, base_hash
 
@@ -453,7 +541,8 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         row = {"round_id": r.round_id, "cohort": len(r.cohort), "resumed": r.phase.value,
                "leader": self.node_id, "term": self.rlog.term}
         if r.phase == Phase.COLLECTING:
-            if len(r.accepted) == len(self._expected_inputs(r)):
+            if len(r.accepted) == len(self._expected_inputs(r)) or \
+                    (self.async_mode and len(r.accepted) >= self.buffer):
                 self.track.all_in.set()
             self._send_round_start(r)  # tell rejoined clients about it
             return await self._close_round(r, model, base_hash, T=0.0, allow_extension=False)
@@ -491,15 +580,19 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
 
     async def _one_round(self, model, base_hash):
         cfg = self.cfg
+        await self._await_rejoin()
         r_id = self.sm.next_round_id
         now = time.monotonic()
         dead_after = float(self.dcfg["dead_after_s"])
         infos = [ClientInfo(c.client_id, c.n_samples, alive=now - c.last_seen < dead_after)
                  for c in self.clients.values()]
-        size = cohort_size(cfg["round"], sum(i.alive for i in infos))
-        cohort = self.selector.select(infos, size, rng(self.seed, "select", r_id))
-
-        T = self.policy.deadline()
+        if self.async_mode:  # every live client trains continuously; the round is a buffer
+            cohort = sorted(i.client_id for i in infos if i.alive)
+            T = float(cfg["async"]["max_wait_s"])
+        else:
+            size = cohort_size(cfg["round"], sum(i.alive for i in infos))
+            cohort = self.selector.select(infos, size, rng(self.seed, "select", r_id))
+            T = self.policy.deadline()
         secagg = bool(cfg["secagg"]["enabled"])
         groups = secagg_groups_for(cfg, cohort, self.seed, r_id) if secagg else []
         await self._failpoint(r_id, "before_open")
@@ -527,11 +620,22 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         self._log_row(row, self.track)
         return model, base_hash
 
-    async def _plain_inputs(self, accepted) -> list[WeightedInput]:
+    async def _plain_inputs(self, accepted, r: RoundState | None = None) -> list[WeightedInput]:
+        """The accepted updates in sorted order. Async: each scaled by its staleness discount
+        s(tau), tau from the logged base round, exactly as emulated FedBuff scales the vector
+        (not the weight, which a weighted mean would divide back out)."""
+        discount = None
+        if self.async_mode and r is not None:
+            from dfl.workloads import staleness_scale as discount  # = fedbuff.staleness_discount
+        exponent = float(self.cfg["async"]["staleness_exponent"])
         inputs = []
         for cid in sorted(accepted):
             a = accepted[cid]
             vec = bytes_to_vector(await asyncio.to_thread(self.blobs.get, a.update_hash))
+            if discount is not None:
+                tau = r.staleness(a.base_round, self.sm.rounds)
+                if tau:
+                    vec = vec * discount(tau, exponent)
             inputs.append(WeightedInput(cid, vec, a.weight))
         return inputs
 
@@ -586,7 +690,10 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
         if len(accepted) < self.k:
             return await self._abort_round(r, f"{len(accepted)} < K={self.k}", row, model, base_hash)
         row["contributing"] = len(accepted)
-        return await self._aggregate_and_commit(r, await self._plain_inputs(accepted), accepted, model,
+        if self.async_mode:
+            taus = [r.staleness(a.base_round, self.sm.rounds) for a in accepted.values()]
+            row.update(staleness_mean=sum(taus) / len(taus), staleness_max=max(taus))
+        return await self._aggregate_and_commit(r, await self._plain_inputs(accepted, r), accepted, model,
                                                 base_hash, row)
 
     def _aggregate(self, r: RoundState, inputs: list[WeightedInput], model):
@@ -624,7 +731,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             return await self._commit_aggregate(r, logged, r.result_hash, accepted, model, row)
         again = again_hash = None
         try:
-            inputs = await self._secagg_unmask(r) if r.secagg else await self._plain_inputs(accepted)
+            inputs = await self._secagg_unmask(r) if r.secagg else await self._plain_inputs(accepted, r)
             again = self._aggregate(r, inputs, model)
             again_hash = hashlib.sha256(vector_to_bytes(again)).hexdigest()
         except BlobUnavailable as e:
@@ -659,8 +766,11 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
                    model_sha256=tensor_hash(new_model), model_blob=model_hash, result_blob=result_hash)
         every = int(self.cfg["eval"]["every"])
         if self.sm.committed_rounds % every == 0 or self.sm.committed_rounds == self.target:
-            m = await asyncio.to_thread(self.trainer.evaluate, new_model, self.ds.x_test, self.ds.y_test)
+            m = await asyncio.to_thread(self.trainer.evaluate, new_model, self.x_test, self.y_test)
             row.update(test_loss=m["loss"], test_acc=m["accuracy"])
+            if self.asr_set is not None:  # backdoor success: triggered test images sent to the target
+                a = await asyncio.to_thread(self.trainer.evaluate, new_model, *self.asr_set)
+                row["asr"] = a["accuracy"]
         self._log_row(row, track)
         return new_model, model_hash
 
@@ -679,7 +789,7 @@ class Coordinator(SecAggLeaderMixin, rpc.CoordinatorServicer):
             committed_rounds=self.sm.committed_rounds))
         self._send(list(self.clients), done)
         model = bytes_to_vector(await asyncio.to_thread(self.blobs.get, self.sm.model_hash))
-        final = self.trainer.evaluate(model, self.ds.x_test, self.ds.y_test)
+        final = self.trainer.evaluate(model, self.x_test, self.y_test)
         self.run.meta.update(mode="deployment", split_sha256=self.split_digest,
                              n_params=int(model.numel()))
         self.run.finish(final_test_acc=final["accuracy"], final_test_loss=final["loss"],

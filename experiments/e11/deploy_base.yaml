@@ -1,0 +1,11 @@
+# E11 in deployment: the same 10 client processes and speed profile (clients 0-1 5x slower,
+# 2-3 2x slower: real waits after training), sync vs async FedBuff, wall clock to accuracy.
+#   python -m dfl.deploy.local --config experiments/e11/deploy_sync.yaml --replicas 3
+#   python -m dfl.deploy.local --config experiments/e11/deploy_async.yaml --replicas 3
+base: ../spec_base.yaml
+clients: {n: 10}
+train: {model: small_cnn, local_epochs: 1, max_local_steps: 60}
+sim:
+  slowdown: {0: 5.0, 1: 5.0, 2: 2.0, 3: 2.0}
+deploy: {client_device: cpu}
+eval: {every: 1}

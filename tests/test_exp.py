@@ -15,8 +15,8 @@ def runs(exp_id: str, variant: str | None = None, seeds: list[int] | None = None
     return exp.build_plan(REG, exp_id, variant, seeds).n_runs
 
 
-def test_every_experiment_e0_to_e13_is_registered():
-    assert {f"E{i}" for i in range(14)} <= set(REG["experiments"])
+def test_every_experiment_e0_to_e14_is_registered():
+    assert {f"E{i}" for i in range(15)} <= set(REG["experiments"])
     assert "RAFT" in REG["experiments"]
 
 
@@ -47,13 +47,25 @@ def test_registry_paths_exist():
     ("E5", "failpoints", 5 * (1 + 6 + 1 + 8)),  # 5 trials x (plain: none + 6 phases, secagg: none + 8 phases)
     ("E5", "chaos", 4),
     ("E5", "integration", 1),
-    ("E8", "cifar", 336),                 # 7 defenses x 5 attacks x 3 fractions + 7 clean baselines, 3 seeds
+    ("E8", "cifar", 378),                 # 7 defenses x 5 attacks x 3 fractions + 7 clean + 14 ALIE z=1/2, 3 seeds
+    ("E8", "mnist", 378),
     ("E9", "inversion", 3),
+    ("E9", "shadow", 1),
+    ("E9", "mnist", 108 + 3 + 1),         # the grid (36 x 3), inversion (3 seeds), one shadow attack
+    ("E10", "flat", 18),                  # 5 methods at rank 8 + naive / ffa at ranks 4 and 16, 2 seeds
+    ("E10", "deploy", 2),                 # the deployed run and its emulated twin
     ("E10", "smoke", 1),
     ("E10", "sweep_0.5b", 10),
     ("E10", "headline_1.5b", 15),
     ("E11", None, (4 * 2 + 2) * 3),       # 4 methods x {clean, faulty} + 2 DP extras, 3 seeds
+    ("E11", "deploy", 2 * 3),             # sync and async deployments, 3 seeds
     ("E12", None, 7 * 3),
+    ("E13", None, 16 * 3),                # CIFAR uplink: 16 compressors, 3 seeds
+    ("E13", "gossip", (9 + 3) * 3),       # CHOCO: 9 compressors + 3 gamma extras
+    ("E13", "mnist", 8 * 3),
+    ("E14", None, (5 * 3 + 2) * 3),       # 5 topologies x 3 sizes (sync) + 2 async extras
+    ("E14", "churn", 3 * 3 * 2 * 3 + 900),  # D-PSGD churn grid + 900 SWIM simulations
+    ("E14", "crash", 4 * 2 * 3),
     ("E7", "large", None),
     ("RAFT", None, 12000),
 ])
@@ -76,13 +88,13 @@ def test_run_counts_match_the_grid_files():
 
 def test_seeds_override_scales_the_run_count():
     assert runs("E2", "mnist", [0]) == 12
-    assert runs("E8", "cifar", [0, 1]) == 336 // 3 * 2
+    assert runs("E8", "cifar", [0, 1]) == 378 // 3 * 2
     assert runs("E1", "mnist", [7]) == 6 and runs("E0", None, [0, 1]) == 2
 
 
 def test_only_filter_applies_to_grids():
     plan = exp.build_plan(REG, "E8", "mnist", only=["krum"])
-    assert 0 < plan.n_runs < 336 // 3 * 3
+    assert 0 < plan.n_runs < 378
     assert all("krum" in r for r in plan.runs[0])
 
 
@@ -117,6 +129,12 @@ def test_slurm_lines_use_array_jobs():
     assert "TOTAL=10000" in out and "raft_sim.sbatch" in out
     out = exp.slurm_script(exp.build_plan(REG, "E10", "sweep_0.5b"), REG, None, None, [], None)
     assert "--array=0-9%2" in out and "e10_gpu.sbatch" in out and "--prefetch" in out
+    out = exp.slurm_script(exp.build_plan(REG, "E10", "flat"), REG, None, None, [], None)
+    assert "dfl.fedlora.run_flat --grid experiments/e10/flat_grid.yaml --prefetch" in out and "--array=0-17%2" in out
+    out = exp.slurm_script(exp.build_plan(REG, "E10", "deploy"), REG, None, None, [], None)
+    assert "E10_MODE=deploy" in out and "e10_gpu.sbatch experiments/e10/deploy.yaml" in out
+    out = exp.slurm_script(exp.build_plan(REG, "E9", "cifar"), REG, None, None, [], None)
+    assert "--dependency=singleton" in out and "dfl.privacy.shadow --prefix cifar_e9" in out
 
 
 def test_array_never_larger_than_the_grid():
@@ -137,9 +155,24 @@ def test_cli_dry_run_lists_total(capsys):
 def test_cli_list_and_overrides_check(capsys):
     exp.main(["--list"])
     out = capsys.readouterr().out
-    assert "E13" in out and "headline_1.5b" in out
+    assert "E13" in out and "E14" in out and "headline_1.5b" in out
     with pytest.raises(SystemExit):
         exp.main(["E8", "--dry-run", "rounds=2"])  # grids cannot take key=value overrides
+
+
+def test_new_step_kinds_commands():
+    v = REG["experiments"]
+    st = v["E11"]["variants"]["deploy"]["steps"][0]
+    assert exp.step_commands(st, "E11", "deploy", None, [0, 1, 2], None, [])[0][2:] == [
+        "-m", "dfl.deploy.experiments", "e11", "--seeds", "0", "1", "2"]
+    st = v["E10"]["variants"]["deploy"]["steps"][0]
+    dep, twin = exp.step_commands(st, "E10", "deploy", None, [0], None, [])
+    assert dep[2:5] == ["-m", "dfl.deploy.local", "--config"] and twin[2:4] == ["-m", "dfl.fedlora.run_flat"]
+    st = v["E10"]["variants"]["flat"]["steps"][0]
+    assert exp.step_commands(st, "E10", "flat", None, [0], None, [])[0][2:4] == ["-m", "dfl.fedlora.run_flat"]
+    st = v["E9"]["variants"]["shadow"]["steps"][0]
+    assert exp.step_commands(st, "E9", "shadow", None, [0], None, [])[0][2:] == [
+        "-m", "dfl.privacy.shadow", "--prefix", "e9"]
 
 
 def test_fedlora_grid_with_seeds_uses_a_derived_grid_without_writing_on_dry_run(tmp_path):

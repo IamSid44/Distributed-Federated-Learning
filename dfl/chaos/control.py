@@ -64,6 +64,7 @@ class Cluster:
         ep = plan.get("endpoints") or {}
         self.coord_addr = {name: ep[name]["client"] for name in self.procs("coord") if name in ep}
         self._stubs: dict[str, Any] = {}
+        self._ev_pos: dict[str, dict] = {}   # host -> {run dir: byte offset} for coord_events
 
     # -------------------------------------------------------------- topology
     def procs(self, role: str | None = None, host: str | None = None) -> list[str]:
@@ -153,6 +154,22 @@ class Cluster:
         names = sorted(self.coord_addr)
         res = await asyncio.gather(*(one(n, self.coord_addr[n]) for n in names))
         return dict(zip(names, res, strict=True))
+
+    async def coord_events(self, kinds: list[str] | None = None) -> list[dict]:
+        """New coordinator events (coordinator_events.jsonl) since the last call, from the agent of every
+        host that runs a coordinator (agent op `events`; it remembers nothing, the offsets live here).
+        Hosts whose agent does not answer are skipped and read from the same offset next time."""
+        kinds = kinds or ["phase", "became_leader", "failpoint"]
+        out: list[dict] = []
+        for host in sorted({self.host_of[n] for n in self.procs("coord")}):
+            try:
+                r = await self.call(host, {"op": "events", "pos": self._ev_pos.get(host), "kinds": kinds}, 5.0)
+            except (TimeoutError, OSError, ValueError):
+                continue
+            if r.get("ok"):
+                self._ev_pos[host] = r.get("pos") or {}
+                out += r.get("events") or []
+        return out
 
     async def leader(self, statuses: dict[str, dict | None] | None = None) -> tuple[str | None, dict | None]:
         """(proc name, status) of the coordinator that claims leadership in the highest term."""

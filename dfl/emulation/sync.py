@@ -6,7 +6,7 @@ slowdown factors make stragglers, dropout_prob drops clients for a round, and
 `crash` kills a client from a given round onwards, `join` holds a client back until a given
 round, and `exclude` keeps clients out entirely (unlearning by retraining, E12).
 
-Uplink compression (`compress`, E13 part 2): each honest client's update, after the DP clip/noise
+Uplink compression (`compress`, E13): each honest client's update, after the DP clip/noise
 transforms, goes through dfl.plugins.compress before aggregation; error-feedback residuals persist per
 client across rounds (`comp_state`). Only the uplink is compressed: the downlink model is dense. The
 log gets bytes_up_compressed and cum_bytes_up_compressed. Attackers' updates are not compressed.
@@ -25,13 +25,14 @@ import torch
 
 from dfl.common.hashing import tensor_hash
 from dfl.common.seeds import derive_seed, rng, set_global_determinism, torch_gen
+from dfl.common.serialize import load_vector
 from dfl.core.round_policy import DeadlinePolicy, Outcome, cohort_size
 from dfl.data.datasets import TensorDataset, load_dataset
 from dfl.data.split import Split, client_id, split_for_run
 from dfl.emulation.batched import BatchedTrainer
 from dfl.interfaces import ClientInfo, RoundContext, Shard, Vector, WeightedInput
 from dfl.plugins.aggregators import build_aggregator
-from dfl.plugins.attacks import build_attack, stamp_trigger
+from dfl.plugins.attacks import build_attack, malicious_indices, stamp_trigger
 from dfl.plugins.compress import Compressor, build_compressor
 from dfl.plugins.selectors import SELECTORS
 from dfl.plugins.trainers.sgd import SGDTrainer
@@ -99,7 +100,16 @@ class Federation:
         self.aggregator = build_aggregator(cfg["aggregation"])
         self.selector = SELECTORS[cfg["round"]["selector"]]()
         self.policy = DeadlinePolicy(cfg["round"]["deadline"])
+        # init.model_path: start from a saved flat model (e.g. a pretrained checkpoint) instead of the seeded init
+        # (the seeded init still runs, so the global RNG state is the same either way).
         self.global_model = self.trainer.init_model(self.seed)
+        init = (cfg.get("init") or {}).get("model_path")
+        if init:
+            loaded = load_vector(init, self.device).to(torch.float32).reshape(-1)
+            if loaded.numel() != self.global_model.numel():
+                raise ValueError(f"init.model_path {init}: {loaded.numel()} parameters, model "
+                                 f"{cfg['train']['model']} has {self.global_model.numel()}")
+            self.global_model = loaded
         self.n_params = self.global_model.numel()
         self.model_bytes = self.n_params * int(cfg["comm"]["bytes_per_param"])
         # Uplink compression; the downlink stays dense. comp_state[cid] holds a client's error-feedback
@@ -139,8 +149,9 @@ class Federation:
         cfg = self.cfg
         n = len(self.clients)
         ac = cfg["attack"]
-        n_mal = int(round(float(ac["fraction"]) * n))
-        picks = rng(self.seed, "malicious").choice(n, size=n_mal, replace=False) if n_mal else []
+        # attack.clients (explicit indices) or round(fraction * N) seeded picks; the deployment uses the same set
+        picks = malicious_indices(ac, n, self.seed)
+        n_mal = len(picks)
         self.malicious = {client_id(int(i)) for i in picks}
         self.attack = build_attack(ac, n, n_mal, self.ds.num_classes) if n_mal else None
         self.attack_start = int(ac.get("start_round", 0))

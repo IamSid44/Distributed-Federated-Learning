@@ -16,6 +16,17 @@ ACCEPTED or DUPLICATE, never count it twice or see two different updates. RoundA
 state of that round (B7): training stops at the next step, nothing is (re)submitted, and its
 SecAgg secrets are forgotten.
 
+Async FedBuff (`async.enabled`): the client trains back to back on the newest model it has seen
+and offers the update, tagged with the round it trained from (`base_round`), to the newest open
+round; the leader applies the staleness discount. REJECTED_LATE ("buffer full"), NOT_IN_COHORT or
+an aborted round only move the same update on to the next round. After an update is placed in
+round R the client waits for a round newer than R before training again (a second update for R
+would only be a conflict).
+
+Byzantine clients (`attack.*`, dfl.plugins.attacks.malicious_indices picks the same seeded set as
+the emulator, or `attack.clients`): from `attack.start_round` on, the shard is poisoned before
+training and the delta corrupted after it, then submitted (plain or masked) like any other.
+
 Device-level faults for local runs without Docker, read from the same `sim`
 config block the emulator uses:
   sim.slowdown[index]  slow device: training wall time is stretched by this factor
@@ -45,15 +56,15 @@ from dfl.blobstore.pool import BlobPool
 from dfl.common.seeds import rng, set_global_determinism
 from dfl.common.serialize import bytes_to_vector, vector_to_bytes
 from dfl.config import config_hash, load_config
-from dfl.data.shards import load_shard
 from dfl.data.split import client_id
-from dfl.interfaces import RoundContext, Shard
+from dfl.interfaces import RoundContext
 from dfl.net.routes import resolve
 from dfl.obs import emit
-from dfl.plugins.trainers.sgd import SGDTrainer
+from dfl.plugins.attacks import NEEDS_BENIGN_STATS, build_attack, malicious_indices
 from dfl.proto import fl_pb2 as pb
 from dfl.proto import fl_pb2_grpc as rpc
 from dfl.secagg.protocol import RevealRefused, RevealStore, SecAggAbort, SecAggClient, quantize
+from dfl.workloads import expected_weight
 
 log = logging.getLogger("dfl.client")
 RETRYABLE = {grpc.StatusCode.UNAVAILABLE, grpc.StatusCode.DEADLINE_EXCEEDED}
@@ -91,13 +102,15 @@ class ClientNode:
         n = int(cfg["clients"]["n"])
         torch.set_num_threads(max(1, (os.cpu_count() or 2) // (n + 1)))
 
-        d = load_shard(cfg, index)  # this client's data only
         dev = self.dcfg["client_device"]
         if dev == "auto":
             dev = "cuda" if torch.cuda.is_available() else "cpu"
-        self.device = dev
-        self.shard = Shard(self.cid, d["x"].to(dev), d["y"].to(dev))
-        self.trainer = SGDTrainer(cfg["train"], int(d["x"].shape[1]), int(d["num_classes"]), dev)
+        from dfl.workloads import client_workload  # its fedlora imports are lazy: vision needs none
+
+        # this client's data only; device: where received models live (fedlora: cpu)
+        self.trainer, self.shard, self.device = client_workload(cfg, index, dev)
+        self._setup_attack(cfg, index)
+        self.async_mode = bool(cfg["async"]["enabled"])
 
         sim = cfg["sim"]
         self.slowdown = float({int(k): v for k, v in (sim.get("slowdown") or {}).items()}.get(index, 1.0))
@@ -116,6 +129,22 @@ class ClientNode:
         self._init_round_state()
         self.reveals = RevealStore(state_dir / f"{self.cid}.reveals.json")
 
+    def _setup_attack(self, cfg: dict, index: int) -> None:
+        """Byzantine client: the same seeded malicious set as the emulator (or attack.clients)."""
+        ac = cfg["attack"]
+        n = int(cfg["clients"]["n"])
+        bad = malicious_indices(ac, n, self.seed)
+        self.attack = None
+        self.attack_start = int(ac.get("start_round", 0))
+        if index not in bad:
+            return
+        if ac["name"] in NEEDS_BENIGN_STATS:
+            raise ValueError(f"attack {ac['name']!r} needs the honest updates' statistics; emulation only")
+        nc = getattr(self.trainer, "num_classes", None)
+        if nc is None:
+            nc = int(self.shard.y.max()) + 1 if self.shard.y.dtype == torch.long else 10
+        self.attack = build_attack(ac, n, len(bad), int(nc))
+
     def _init_round_state(self) -> None:
         self.busy: set[int] = set()
         # One round at a time: the trainer owns a single model object.
@@ -133,6 +162,10 @@ class ClientNode:
         self.sa: dict[int, SecAggClient] = {}
         self.sa_meta: dict[int, tuple[int, int]] = {}
         self.sa_trained: dict[int, asyncio.Future] = {}
+        # Async (FedBuff): the newest RoundStart, a wake-up for the training loop, and the loop.
+        self._latest_rs: pb.RoundStart | None = None
+        self._new_round = asyncio.Event()
+        self._async_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------ persistence
     def _see_term(self, term: int) -> bool:
@@ -286,6 +319,10 @@ class ClientNode:
             r = msg.fence.round_id
             if r in self.aborted:
                 pass
+            elif getattr(self, "async_mode", False):
+                if r in self.unacked and r not in self.inflight:  # a new leader re-announced it
+                    asyncio.create_task(self._submit(self.unacked[r], resubmit=True))
+                self._async_notify(msg)
             elif self.cid in msg.cohort and r not in self.busy:
                 self.busy.add(r)
                 asyncio.create_task(self._do_round(msg))
@@ -368,7 +405,7 @@ class ClientNode:
                            min_participants=int(self.cfg["round"]["min_participants"]))
         ctx.extra["should_stop"] = lambda: r in self.aborted or (self.abandon_stale and self.newest_round > r)
         t_train = time.monotonic()
-        delta, n_k, loss = await asyncio.to_thread(self.trainer.train, model, self.shard, ctx)
+        delta, n_k, loss = await self._local_train(model, r, ctx)
         train_s = time.monotonic() - t_train
         if self.slowdown > 1.0:  # a slower device takes proportionally longer
             await asyncio.sleep((self.slowdown - 1.0) * train_s)
@@ -386,7 +423,7 @@ class ClientNode:
                 fut.set_result((delta.cpu(), n_k, loss, train_s, len(model_bytes), t0))
             return
 
-        weight = float(n_k) if self.cfg["aggregation"]["weighting"] == "samples" else 1.0
+        weight = expected_weight(self.cfg, n_k, False)
         data = vector_to_bytes(delta.cpu())
         update_hash, replicas = await asyncio.to_thread(self.blobs.put, data, "update")
         req = pb.SubmitUpdateRequest(fence=self._newest_fence(rs.fence), client_id=self.cid,
@@ -396,8 +433,100 @@ class ClientNode:
         status = await self._submit(req)
         self._event(kind="round", round_id=r, status=status, update_hash=update_hash, n=n_k,
                     loss=loss, train_s=train_s, total_s=time.monotonic() - t0, replicas=replicas,
-                    bytes_down=len(model_bytes), bytes_up=len(data))
-        log.info("%s round %d: %s (train %.1fs, loss %.4f)", self.cid, r, status, train_s, loss)
+                    bytes_down=len(model_bytes), bytes_up=len(data), malicious=self._attacking(r))
+        wait = getattr(self.trainer, "lock_wait_s", 0.0)  # FedLoRA: time queued for the shared GPU
+        log.info("%s round %d: %s (train %.1fs incl. %.1fs GPU wait, loss %.4f)", self.cid, r, status,
+                 train_s, wait, loss)
+
+    def _attacking(self, r: int) -> bool:
+        return getattr(self, "attack", None) is not None and r >= self.attack_start
+
+    async def _local_train(self, model, r: int, ctx: RoundContext):
+        """Train on the shard; a Byzantine client poisons the shard first and corrupts the delta
+        after (from attack.start_round on), before any masking or upload."""
+        attacking = self._attacking(r)
+        shard = self.attack.poison_shard(self.shard, ctx) if attacking else self.shard
+        delta, n_k, loss = await asyncio.to_thread(self.trainer.train, model, shard, ctx)
+        if attacking:
+            delta = self.attack.corrupt(delta, shard, ctx)
+        return delta, n_k, loss
+
+    # ------------------------------------------------------------------ async FedBuff
+    def _async_notify(self, rs: pb.RoundStart) -> None:
+        if self._latest_rs is None or rs.fence.round_id >= self._latest_rs.fence.round_id:
+            self._latest_rs = rs
+        self._new_round.set()
+        if self._async_task is None or self._async_task.done():
+            self._async_task = asyncio.create_task(self._async_loop())
+
+    async def _wait_round_after(self, r: int) -> pb.RoundStart:
+        """The newest RoundStart once one newer than round r (and not aborted) has arrived."""
+        while True:
+            rs = self._latest_rs
+            if rs is not None and rs.fence.round_id > r and rs.fence.round_id not in self.aborted:
+                return rs
+            self._new_round.clear()
+            await self._new_round.wait()
+
+    async def _async_loop(self) -> None:
+        """FedBuff client: train on the newest model, offer the update to the newest open round,
+        then train again once a round newer than the one it landed in has opened. Never dies
+        silently: a failed step is recorded and the loop carries on with the next round."""
+        placed = -1  # newest round this client's update went to (or was skipped for)
+        while True:
+            rs = await self._wait_round_after(placed)
+            try:
+                placed = await self._async_step(rs)
+            except asyncio.CancelledError:
+                raise
+            except Exception as e:  # e.g. blob store down: record it, keep going
+                log.exception("%s async step from round %d failed", self.cid, rs.fence.round_id)
+                self._event(kind="round", round_id=rs.fence.round_id, status=f"failed:{type(e).__name__}",
+                            error=str(e)[:200])
+                placed = rs.fence.round_id
+                await asyncio.sleep(0.5)
+
+    async def _async_step(self, rs: pb.RoundStart) -> int:
+        """Train once from round b = rs's model and place the update; returns the round it went to."""
+        b = rs.fence.round_id
+        if self.crash_round is not None and b >= self.crash_round:
+            log.warning("%s: crashing at round %d", self.cid, b)
+            self._event(kind="crash", round_id=b)
+            os._exit(137)
+        if rng(self.seed, "dropout", b, self.cid).random() < self.dropout_prob:
+            self._event(kind="round", round_id=b, status="dropped_out")
+            return b
+        t0 = time.monotonic()
+        model_bytes = await asyncio.to_thread(self.blobs.get, rs.model_hash)
+        model = bytes_to_vector(model_bytes, self.device)
+        ctx = RoundContext(b, self.seed, model, self.cfg, client_id=self.cid, n_samples=len(self.shard),
+                           min_participants=int(self.cfg["round"]["min_participants"]))
+        t_train = time.monotonic()
+        delta, n_k, loss = await self._local_train(model, b, ctx)
+        train_s = time.monotonic() - t_train
+        if self.slowdown > 1.0:
+            await asyncio.sleep((self.slowdown - 1.0) * train_s)
+        # Unscaled: the leader applies s(tau) from base_round, so the discount cannot be skipped.
+        data = vector_to_bytes(delta.cpu())
+        update_hash, replicas = await asyncio.to_thread(self.blobs.put, data, "update")
+        weight = expected_weight(self.cfg, n_k, False)
+        cur = self._latest_rs
+        status = "not_sent"
+        while True:
+            R = cur.fence.round_id
+            req = pb.SubmitUpdateRequest(fence=self._newest_fence(cur.fence), client_id=self.cid,
+                                         update_hash=update_hash, n_samples=n_k, weight=weight,
+                                         base_round=b, bytes_down=len(model_bytes), bytes_up=len(data))
+            status = await self._submit(req)
+            if status not in ("REJECTED_LATE", "REJECTED_NOT_IN_COHORT", "aborted"):
+                break  # placed (ACCEPTED/DUPLICATE), or kept in unacked for R's next RoundStart
+            cur = await self._wait_round_after(R)  # R closed (buffer full) or aborted: the next one
+        self._event(kind="round", round_id=R, base_round=b, staleness=R - b, status=status,
+                    update_hash=update_hash, n=n_k, loss=loss, train_s=train_s, total_s=time.monotonic() - t0,
+                    replicas=replicas, bytes_down=len(model_bytes), bytes_up=len(data),
+                    malicious=self._attacking(b))
+        log.info("%s async: trained on round %d, submitted to %d: %s", self.cid, b, R, status)
+        return R
 
     # ------------------------------------------------------------------ secure aggregation
     async def _sa_begin(self, rs: pb.RoundStart) -> None:
@@ -470,8 +599,7 @@ class ClientNode:
         except asyncio.CancelledError:
             return
         scale, group_size = self.sa_meta[r]
-        w = (float(n_k) if self.cfg["aggregation"]["weighting"] == "samples" else 1.0) \
-            / float(self.cfg["secagg"]["weight_ref"])
+        w = expected_weight(self.cfg, n_k, True)
         x = np.concatenate([delta.numpy().astype(np.float64) * w, [w]])
         q, saturated = quantize(x, scale, group_size, rng(self.seed, "quant", self.cid, r))
         incoming = {s.from_client: s.ciphertext for s in msg.shares if s.to_client == self.cid}

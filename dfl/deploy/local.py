@@ -63,6 +63,22 @@ def free_block(size: int = 100, tries: int = 50) -> int:
     raise RuntimeError("no free block of ports")
 
 
+def prepare_data(cfg: dict) -> str:
+    """What the clients read, written once before any process starts: the vision shard files, or
+    for a FedLoRA run (workload: fedlora) each client's tokenized text-domain cache, so clients
+    never race to download / tokenize it. Returns a one-line summary."""
+    try:
+        from dfl.workloads import is_fedlora, prepare_fedlora_data
+    except ImportError:  # a checkout without the FedLoRA workload
+        is_fedlora = None
+    if is_fedlora is not None and is_fedlora(cfg):
+        prepare_fedlora_data(cfg)  # every client's text-domain token cache (dfl.fedlora.textdomains)
+        return f"fedlora text domains: {int(cfg['clients']['n'])} clients ready"
+    from dfl.data.shards import write_shards
+
+    return f"shards: {write_shards(cfg)}"
+
+
 def stop_agents(plan: dict, agents: list[subprocess.Popen], grace: float = 30.0) -> None:
     """Wait `grace` s for the agents to exit, then ask the survivors to shut down, then kill
     their trees. (On Windows they are also in this process's kill-on-close job, and they watch
@@ -99,7 +115,6 @@ def main(argv: list[str] | None = None) -> int:
     a = ap.parse_args(argv)
 
     from dfl.config import load_config
-    from dfl.data.shards import write_shards
 
     scenario = a.scenario or load_config(a.config, a.overrides)["chaos"]["scenario"]
     stamp = time.strftime("%Y%m%d-%H%M%S")
@@ -114,7 +129,7 @@ def main(argv: list[str] | None = None) -> int:
     plan_schema.dump(plan, plan_path)
     run_dir = Path(plan["shared_root"])
     run_dir.mkdir(parents=True, exist_ok=True)
-    print(f"shards: {write_shards(load_config(meta['config'], meta['overrides']))}", flush=True)
+    print(prepare_data(load_config(meta["config"], meta["overrides"])), flush=True)
 
     agents = []
     (node / "logs").mkdir(exist_ok=True)

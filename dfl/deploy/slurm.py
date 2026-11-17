@@ -4,7 +4,8 @@
                                        [--local-root DIR] [--replicas 3] [key=value ...]
     python -m dfl.deploy.slurm drive --plan PLAN [--scenario S] [--timeout 7200] [--grace 30]
 
-prepare writes the client shard files (shared FS) and the plan (dfl.deploy.plan).
+prepare writes what the clients read (shard files, or the FedLoRA text-domain caches; shared FS)
+and the plan (dfl.deploy.plan).
 drive runs on h0 after the agents have been started (one per node): it waits for every agent,
 plays the scenario with the chaos engine (logging to <shared_root>/chaos.jsonl), and once the
 coordinators are done (all exited, or `grace` seconds after the first one exited 0) stops the
@@ -98,7 +99,7 @@ async def drive(plan: dict, scenario: str | None = None, timeout: float = 7200.0
 
 def prepare(a: argparse.Namespace) -> dict:
     from dfl.config import load_config
-    from dfl.data.shards import write_shards
+    from dfl.deploy.local import prepare_data
     from dfl.deploy.plan import build, slurm_hosts
 
     hosts = a.hosts or slurm_hosts()
@@ -108,13 +109,13 @@ def prepare(a: argparse.Namespace) -> dict:
                  restart_after=a.restart_after, collector=a.collector, dashboard=a.dashboard)
     meta = plan["meta"]
     cfg = load_config(meta["config"], meta["overrides"])
-    shards = write_shards(cfg)
+    shards = prepare_data(cfg)  # vision shards, or the FedLoRA text-domain caches (shared FS)
     Path(a.plan_out).parent.mkdir(parents=True, exist_ok=True)
     plan_schema.dump(plan, a.plan_out)
     Path(plan["shared_root"]).mkdir(parents=True, exist_ok=True)
     plan_schema.dump(plan, Path(plan["shared_root"]) / "plan.json")
     return {"plan": a.plan_out, "run_id": plan["run_id"], "shared_root": plan["shared_root"],
-            "shards": str(shards), "roles": meta["roles"]}
+            "data": shards, "roles": meta["roles"]}
 
 
 def main(argv: list[str] | None = None) -> int:

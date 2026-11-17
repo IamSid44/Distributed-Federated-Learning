@@ -1,0 +1,29 @@
+# E10 deployed-path smoke: tiny random Qwen2 (cached tokenizer/config), offline synthetic text
+# domains, 2 clients, 2 rounds; CPU is fine. Checks the deployed workload end to end in minutes.
+#   python -m dfl.fedlora.run_flat --config experiments/e10/deploy_smoke.yaml        # emulated twin
+#   python -m dfl.deploy.local --config experiments/e10/deploy_smoke.yaml             # deployed
+#   python analysis/e10.py deployed --name e10dep_smoke                               # bit-identity check
+base: deploy.yaml
+name: e10dep_smoke
+device: cpu
+clients: {n: 2}
+rounds: 2
+round:
+  min_participants: 2
+  deadline: {policy: fixed, fixed_s: 300.0}
+fedlora:
+  deploy:
+    model: trl-internal-testing/tiny-Qwen2ForCausalLM-2.5
+    domains: ["synthetic:0", "synthetic:1"]
+    seq_len: 32
+    n_train: 16
+    n_test: 4
+    r: 2
+    alpha: 4
+    lr: 1.0e-2
+    local_steps: 2
+    batch_size: 2
+    eval_every: 1
+    demo_tokens: 0
+deploy:
+  start_timeout_s: 120.0

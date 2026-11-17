@@ -224,3 +224,50 @@ def test_windows_job_kills_tree_when_owner_is_killed(tmp_path):
     finally:
         if owner.poll() is None:
             hard_kill(owner)
+
+
+def test_agent_reads_coordinator_phase_events(tmp_path):
+    """Agent op `events` (the chaos engine's at_phase source): complete lines only, from a byte offset."""
+    import asyncio as aio
+
+    from dfl.deploy.agent import Agent, coord_run_dirs, read_events
+
+    plan = build(CFG, ["127.0.0.1"], ["clients.n=2", "round.min_participants=2"], replicas=3, base=40000,
+                 local_root=str(tmp_path / "loc"), runs_root=tmp_path / "runs", stamp="S")
+    dirs = coord_run_dirs(plan, "127.0.0.1")
+    assert dirs == [tmp_path / "loc" / "run"]
+    dirs[0].mkdir(parents=True)
+    f = dirs[0] / "coordinator_events.jsonl"
+    rows = [{"event": "became_leader", "node": "r0"}, {"event": "phase", "round_id": 1, "point": "after_open"}]
+    f.write_bytes(b"".join(json.dumps(r).encode() + b"\r\n" for r in rows) + b'{"event": "pha')
+    pos, got = read_events(f, 0, ["phase"])
+    assert got == rows[1:] and pos == len(f.read_bytes()) - len(b'{"event": "pha')
+    assert read_events(f, pos) == (pos, [])  # the torn line waits
+    agent = Agent(plan, "127.0.0.1")
+    r = aio.run(agent.handle({"op": "events", "pos": None, "kinds": None}))
+    assert r["ok"] and r["events"] == rows and r["pos"] == {dirs[0].as_posix(): pos}
+    r = aio.run(agent.handle({"op": "events", "pos": r["pos"]}))
+    assert r["events"] == []
+
+
+def test_lan_plan_is_portable_and_prints_every_machine():
+    from dfl.deploy.lan import commands, make_plan
+
+    hosts = ["192.168.1.10", "192.168.1.11", "192.168.1.12"]
+    plan = make_plan("experiments/e1/iid.yaml", hosts, ["clients.n=5"], scenario="experiments/chaos/smoke.yaml",
+                     stamp="S")
+    root = str(ROOT)
+    for n in plan["nodes"]:
+        assert n["agent_port"] == 21010
+        for p in n["procs"]:
+            assert not any(root in a or root.replace("\\", "/") in a for a in p["argv"]), p["argv"]
+            if p["role"] in ("coord", "client"):
+                assert p["argv"][0] == "python" and "experiments/e1/iid.yaml" in p["argv"]
+    assert plan["local_root"] == "runs/_procs/lan_S" and plan["shared_root"] == f"runs/{plan['run_id']}"
+    assert plan["meta"]["roles"]["192.168.1.12"] == ["coord_r2", "client2"]
+    cfg = load_config(plan["meta"]["config"], plan["meta"]["overrides"])
+    assert cfg["chaos"]["failpoints"] == [{"round": 2, "point": "after_aggregated"}]
+    text = "\n".join(commands(plan, "runs/_plans/x.json", "experiments/chaos/smoke.yaml"))
+    for h in hosts:
+        assert f"python -m dfl.deploy.agent --plan runs/_plans/x.json --host {h}" in text
+    assert "python -m dfl.deploy.slurm drive --plan runs/_plans/x.json --scenario experiments/chaos/smoke.yaml" in text

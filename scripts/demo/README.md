@@ -1,4 +1,4 @@
-# Live demonstration runbook: five acts
+# Live demonstration runbook: five acts (and an optional sixth)
 
 Each act starts the dashboard, launches the run with `DFL_OBS_ADDR` pointing at it, injects a chaos scenario,
 and ends with the post-run checkers (`python -m dfl.checkers.post`) and the dashboard's live checkers printed
@@ -10,16 +10,25 @@ as one table and one banner: a green `ALL CHECKERS GREEN` or a red `NOT GREEN: <
 | 1 | `act1_equivalence` | none | C1-C6, same final model hash | emulation, then 3 replicas |
 | 2 | `act2_leader_kill` | `experiments/chaos/demo_leader_phases.yaml` | C1, C2, C4, no round lost | 3 replicas |
 | 3 | `act3_secagg_dropout` | `demo_secagg_failover.yaml` + a client dying after sharing keys | C1, C2, C3, C4, C7, C9 | 3 replicas, SecAgg+ |
-| 4 | `act4_byzantine` | backdoor attackers (no Raft) | ASR table flips with g | emulation only |
+| 4 | `act4_byzantine` | backdoor attackers (no Raft) | ASR table flips with g | emulation |
+| 4 (`--deployed`) | `act4_byzantine --deployed` | `demo_byzantine.yaml` (`byzantine` event: 20% backdoor from round 2) | C1, C2, C4, grouped median cuts ASR | 3 replicas, FedAvg then median over SecAgg groups of 2 |
 | 5 | `act5_mixed_chaos` | `demo_mixed.yaml` on `--hosts 3` | C1, C2, C4, C5, C6 | 3 replicas on 3 loopback hosts |
+| 6 (optional) | `demo.py act6` | none | C1, C2, C4 | 3 replicas, deployed FedLoRA (GPU) |
 
 ## Before the talk (once)
 
 ```powershell
 .\.venv\Scripts\python scripts\gen_proto.py            # only if dfl/proto/*_pb2.py are missing
+.\.venv\Scripts\python scripts\demo\demo.py prepare     # the checkpoint every act starts from (about 1 min)
 .\scripts\demo\act2_leader_kill.ps1 -Rounds 3 -Clients 4 --no-pause --no-browser --hold 1   # 1-minute smoke test
 .\scripts\demo\record.ps1 -Act all                     # the recorded backup, see below (about 10-15 min)
 ```
+
+`prepare` trains the demo model (small CNN, MNIST) for 5 emulated rounds and saves
+`datasets/checkpoints/demo_small_cnn.safetensors`; every act then passes `init.model_path=<it>`, so accuracy is meaningful
+from round 1 (a few percent short of converged instead of 10%). `--no-checkpoint` (or `DEMO_NO_CHECKPOINT=1`) starts from
+the seeded init; without a checkpoint the acts run anyway and say so. Act 1 still compares hashes: both modes start from the
+same file.
 
 Close anything on ports 8080 and 7900 (the scripts search upwards for a free one and print the URL they got).
 Keep the laptop on mains power and the Windows power mode on "Best performance": the rounds are CPU bound and the
@@ -45,8 +54,10 @@ Parameters (flag or environment variable): `--rounds` / `DEMO_ROUNDS`, `--client
 `--no-pause` / `DEMO_NO_PAUSE=1` (no ENTER prompts; also automatic when stdin is not a terminal),
 `--no-browser`, `--no-dashboard`, `--hold SECONDS` (keep the dashboard up after the verdict instead of waiting for ENTER),
 `--extra key=value ...` / `DEMO_EXTRA` (any config override, for example `train.model=cifar_cnn`),
-act 4: `--groups 1,5`, `--defenses "median trimmed"`, `--dashboard`.
-Defaults (rounds, clients): laptop 5/5, 6/5, 5/6, 10/20, 8/6; cluster 20/10, 30/20, 20/20, 30/100, 40/20.
+act 4: `--groups 1,5`, `--defenses "median trimmed"`, `--dashboard`, `--deployed` / `DEMO_ACT4_DEPLOYED=1`;
+act 6: `--smoke` (the offline tiny model); `--no-checkpoint`; `prepare --prepare-rounds N`.
+Defaults (rounds, clients): laptop 5/5, 6/5, 5/6, 10/20, 8/6, act 4 deployed 8/10, act 6 2/4; cluster 20/10, 30/20,
+20/20, 30/100, 40/20, act 4 deployed 20/40, act 6 4/4.
 Real multiple nodes: use `scripts/slurm/deploy.sbatch` with the same scenario files
 (`experiments/chaos/demo_*.yaml`) and `experiments/demo/*.yaml`; `demo.py` itself only drives loopback.
 
@@ -61,6 +72,9 @@ Exit code: 0 green, 1 red, 2 the run itself did not start or finish.
 Open the URL printed at the start (default http://127.0.0.1:8080/). Sections: cluster grid (one tile per process,
 role, term), round timeline per phase with the chaos overlay (injected faults as bars), accuracy curve, and the
 checker board (L-C1 ... L-C9 and the liveness monitors L-leaderless, L-commit-gap, L-abort-rate, L-recovery).
+With an attack in the run config the client chips of the attackers carry a purple warning mark (filled once the attack
+round is reached), a "Backdoor ASR" tile appears, and the accuracy charts add the ASR as a dashed purple line with a
+dashed marker at the attack's first round.
 Checkers turn red the moment a violation is seen and stay red. `inconclusive` means "not enough events yet", not failure.
 
 ## Act 1: emulation equals deployment (about 1.5 min on the laptop profile)
@@ -88,6 +102,10 @@ model hashes", `rounds: N of N committed (none lost)`, L-leaderless / L-recovery
 changes, all green.
 
 ## Act 3: SecAgg+ with a dropout and a leader kill during unmasking (about 2 min)
+
+Opener (the script prints the path and pauses): `figures/e9_inversion.png` from E9. The server is the threat: a plain FedSGD
+update inverts back to the training digit, a DP-noised one to noise, and even a SecAgg sum leaks at one SGD step from
+init. So the server must only ever see sums, which is what SecAgg gives, and the rest of the act shows it survives faults.
 
 Config `experiments/demo/secagg.yaml`: `secagg.enabled`, `secagg.plus.enabled`, and `sim.sa_drop_after_share={2: 1}`
 (client index 2 exits after sending its key shares in round 1). Scenario `demo_secagg_failover.yaml`: failpoints
@@ -117,6 +135,29 @@ poisoned groups, clean accuracy, ASR; plus the result check "robust rule cuts AS
 larger g". Reference result (E6, 20 rounds, 3 seeds): FedAvg ASR 99.98%, median g=1 1.5%, median g=5 99.9%.
 The post-run checkers C1-C9 do not apply (no deployment); the banner is green when the ASR pattern is reproduced.
 Short runs may not reproduce it: use at least the default 10 rounds. **This act was not run end to end** (see Validation).
+
+## Act 4, deployed: Byzantine client processes, FedAvg vs grouped median (about 4-6 min)
+
+`demo.py act4 --deployed`: config `experiments/demo/byz_deploy.yaml` (10 clients, Dirichlet(0.5), K = 5, 8 rounds, from the
+checkpoint) under the scenario `experiments/chaos/demo_byzantine.yaml`, whose `byzantine` event the planner compiles into
+`attack.*` of every process (backdoor, 20% of the clients by the seeded pick, boost x3, from round 2). Two deployments with a
+fresh dashboard each: FedAvg, then `aggregation.aggregator=median secagg.enabled=true secagg.group_size=2` (the coordinate
+median across the sums of 5 SecAgg groups). The coordinator logs the backdoor success rate (`asr`, triggered test images
+classified as the target) in every metrics row.
+Audience sees: the two attacker chips marked, clean accuracy holding while the purple ASR line climbs after the marker
+(FedAvg), then the same attack with ASR staying low (median). The script prints both final ASRs and clean accuracies.
+Expected: C1, C2, C4 pass, and the row `asr: grouped median cuts ASR`. Where it breaks (larger groups, the adaptive
+attacker) is the emulated act 4 and E6 / E8. **Not yet run end to end** after the merge.
+
+## Act 6 (optional, GPU laptops): federated LoRA (about 3-5 min plus model load)
+
+`demo.py act6`: `experiments/e10/deploy.yaml` (FFA-LoRA on Qwen2.5-0.5B, 4 clients, one text domain each, sharing the GPU
+under a file lock) for 2 rounds through Raft and the blob store, then one prompt per domain answered by the base model and
+by the federated adapter. Needs the `llm` extra and the model and domains cached once (with internet):
+`python -m dfl.fedlora.run_flat --config experiments/e10/deploy.yaml --prefetch`. `--smoke` runs
+`experiments/e10/deploy_smoke.yaml` instead (tiny random Qwen2, synthetic domains, CPU, offline; the prompts are then noise).
+Talking points: an adapter is about 1.6 MB per round against 2 GB for the full model; the coordinators never load the LLM.
+**Not yet run end to end** after the merge.
 
 ## Act 5: mixed chaos on three loopback hosts (about 3 min)
 
@@ -162,6 +203,8 @@ switch. Ports in use or the browser not opening are not reasons: use the printed
 | 3 | 3 rounds, 4 clients | 43 s run plus start/stop | 2 min |
 | 4 | not run | n/a | 2-4 min (estimate) |
 | 5 | 4 rounds, 4 clients | 70 s run (the partition dominates) | 3 min |
+| 4 deployed | not run | n/a | 4-6 min (estimate) |
+| 6 | not run | n/a | 3-5 min plus model load (estimate, GPU) |
 
 A round is 3 to 8 s here (`train.max_local_steps=40`, `small_cnn`, deadline 20 s); at cluster sizes the deadline of 20 s
 may need raising: `--extra round.deadline.fixed_s=60`.

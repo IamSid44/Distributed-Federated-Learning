@@ -1,4 +1,4 @@
-"""A gossip-learning peer process (E13 deployment): AD-PSGD over gRPC with SWIM membership.
+"""A gossip-learning peer process (E14 deployment): AD-PSGD over gRPC with SWIM membership.
 
     python -m dfl.gossip.node --id 2 --peers p000=127.0.0.1:7300,p001=127.0.0.1:7301,... \
         --config experiments/spec_base.yaml --run-dir runs/<id> [--join p000] [key=value ...]

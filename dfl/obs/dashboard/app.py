@@ -7,7 +7,11 @@
   --ingest   TCP port that dfl.obs.emit pushes to (DFL_OBS_ADDR=host:port); defaults to the plan's obs_addr.
   --replay   feed an existing run directory first (--speed N: N-times real time; omitted: as fast as possible).
              Replay alone uses the event clock (the page stops ticking when the run does).
-  --plan     plan.json: coordinator addresses to poll with GetStatus (2 Hz) and the run id.
+  --plan     plan.json: coordinator addresses to poll with GetStatus (2 Hz) and the run id (and the run's
+             config + overrides when --config is not given).
+  --config / --override   the run config (live checkers: K, SecAgg, replicas; the attacker overlay: attack.*),
+             with the run's key=value overrides. The page marks the malicious clients and plots the
+             backdoor success rate (ASR) the coordinator logs in each metrics row.
 
 Routes: `/` the page, `/ws` snapshot then diffs (coalesced to <= 4 Hz), `/api/snapshot`, `/metrics`
 (Prometheus text), `/healthz`.
@@ -30,7 +34,14 @@ import time
 from argparse import Namespace
 from pathlib import Path
 
-from dfl.obs.collector import Collector, LiveState, _checks_from_args, _parse_hostport, status_addrs_from_plan
+from dfl.obs.collector import (
+    Collector,
+    LiveState,
+    _checks_from_args,
+    _parse_hostport,
+    run_config,
+    status_addrs_from_plan,
+)
 
 log = logging.getLogger("dfl.obs.dashboard")
 STATIC = Path(__file__).parent / "static"
@@ -150,19 +161,11 @@ def create_app(collector: Collector, interval: float = 1.0 / PUSH_HZ):
 async def _amain(a: Namespace) -> None:
     import uvicorn
 
-    cfg = None
-    if a.config:
-        from dfl.config import load_config
-
-        cfg = load_config(a.config, [])
-    elif a.replay and (Path(a.replay) / "config.yaml").exists():
-        import yaml
-
-        cfg = yaml.safe_load((Path(a.replay) / "config.yaml").read_text())
     plan = json.loads(Path(a.plan).read_text()) if a.plan else None
+    cfg = run_config(a, plan)
     ingest = a.ingest or (f"0.0.0.0:{plan['obs_addr'].rpartition(':')[2]}" if plan and plan.get("obs_addr") else None)
     live = bool(ingest or a.status or (plan and not a.replay))
-    state = LiveState(_checks_from_args(a, cfg), clock="wall" if live or not a.replay else "event")
+    state = LiveState(_checks_from_args(a, cfg), clock="wall" if live or not a.replay else "event", cfg=cfg)
     if plan:
         state.run_id = plan.get("run_id")
     col = Collector(state)
@@ -203,7 +206,9 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--replay", help="run directory to replay into the dashboard")
     ap.add_argument("--state-dir", help="replay: the run's state dir (default: <run>/state or config's)")
     ap.add_argument("--speed", type=float, default=None, help="replay speed-up (default: as fast as possible)")
-    ap.add_argument("--config", help="run config (K, SecAgg, replicas) for the live checkers")
+    ap.add_argument("--config", help="run config (K, SecAgg, replicas, attack) for the live checkers")
+    ap.add_argument("--override", action="append", default=[],
+                    help="key=value applied to --config, as the run applies it (repeatable)")
     ap.add_argument("--k", type=int, default=None, help="override K (round.min_participants)")
     ap.add_argument("--replicas", type=int, default=None)
     ap.add_argument("--skew-ms", type=float, default=1.0)

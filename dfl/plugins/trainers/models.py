@@ -1,4 +1,4 @@
-"""Model zoo. `supplied` will point at the course's classifier once we have it.
+"""Model zoo. `mnist_cnn` (McMahan et al. 2017) is the main model; `small_cnn` keeps big sweeps cheap.
 
 No BatchNorm anywhere: running statistics would turn into a second, non-gradient
 quantity to average and would leak per-client data statistics. The `*_gn_*` / `femnist_cnn`

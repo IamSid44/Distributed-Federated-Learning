@@ -4,7 +4,7 @@
 #   sbatch --array=0-1 --gres=gpu:1 scripts/slurm/array_grid.sbatch experiments/e8/cifar_grid.yaml   # GPU: 2 shards
 #   sbatch --array=0-7 scripts/slurm/array_grid.sbatch experiments/e4/grid.yaml                      # CPU: 8 shards
 #   sbatch --array=0-3 scripts/slurm/array_grid.sbatch experiments/e12/grid.yaml --runner unlearning
-#   sbatch --array=0-5 scripts/slurm/array_grid.sbatch experiments/e13/topo.yaml --runner gossip
+#   sbatch --array=0-5 scripts/slurm/array_grid.sbatch experiments/e14/topo.yaml --runner gossip
 # Extra arguments after the grid go to dfl.grid (--runner, --seeds, --only). `python -m dfl.exp E8 --variant cifar
 # --backend slurm` prints these commands for you.
 #

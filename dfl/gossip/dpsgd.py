@@ -1,4 +1,4 @@
-"""Decentralized SGD without a coordinator (E13), in emulation.
+"""Decentralized SGD without a coordinator (E14), in emulation.
 
 Every node holds its own model; the state is X in R^{N x P}, one row per node, all starting from
 the same seeded init. Same clients, data split, trainer, seeds and timing model as the FedAvg
@@ -24,7 +24,10 @@ Churn (gossip.churn): each step an alive node leaves with probability leave_rate
 rejoins with probability join_rate; explicit `events: [{step, leave: [i..]}, {step, join: [i..]}]`
 and the emulator's sim.crash / sim.join also apply. Membership notices a departure after
 `detect_steps` steps (0: at once, the ideal SWIM); until then exchanges with the departed node time
-out and the weight stays on the sender. W is then rebuilt over the alive nodes (gossip.rewire:
+out and the weight stays on the sender; with `gossip.stale_mix: true` (sync only) the departed node
+instead keeps its last model in its neighbours' averages, frozen, as if they reused the last message
+they got from it (the deploy-mode branch's crash study; detect_steps 0 / ~3 / huge reproduces its
+oracle / swim / none detectors). W is then rebuilt over the alive nodes (gossip.rewire:
 the same topology kind over the survivors; false: the induced subgraph, which can disconnect).
 A rejoining node pulls the model of a random neighbour in the new graph before training again.
 
@@ -57,6 +60,7 @@ EXTRA_DEFAULTS: dict[str, Any] = {
     "detect_steps": 0,       # steps before membership notices a departure
     "eval_nodes": 8,         # nodes whose own model is evaluated each eval step
     "compress_gamma": 1.0,   # CHOCO consensus step size when a compressor is set
+    "stale_mix": False,      # sync: undetected departed nodes keep their frozen last model in the mix
 }
 
 
@@ -131,7 +135,12 @@ class Gossip(Federation):
         w = self.W_np
         down = self.believed & ~self.alive
         if down.any():
-            w = drop_unreachable(w, down)
+            if self.g["stale_mix"] and self.mode == "sync":
+                w = w.copy()  # neighbours still mix the departed node's last model; its own row stays frozen
+                w[down] = 0.0
+                w[down, down] = 1.0
+            else:
+                w = drop_unreachable(w, down)
         self.W = torch.as_tensor(w, dtype=torch.float32, device=self.device)
 
     def _churn(self, step: int) -> bool:

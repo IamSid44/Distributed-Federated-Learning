@@ -12,6 +12,7 @@
   --ph-keys: #7c5cbf; --ph-collecting: #2f78c4; --ph-survivors: #1b9a8e; --ph-aggregated: #cf8a0f;
   --ph-committed: #1d8f4e; --ph-aborted: #cc3a3a; --fault: #c0302f; --fault-fill: rgba(192, 48, 47, .14);
   --grid: #d9dde4; --shadow: 0 1px 2px rgba(0, 0, 0, .06);
+  --byz: #8a3fd1; --byz-bg: #f0e6fb;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -21,6 +22,7 @@
     --ph-keys: #a487e6; --ph-collecting: #58a0ee; --ph-survivors: #3cc4b6; --ph-aggregated: #eca93a;
     --ph-committed: #4cc47c; --ph-aborted: #ff6b6a; --fault: #ff6b6a; --fault-fill: rgba(255, 107, 106, .16);
     --grid: #2b323d; --shadow: none;
+    --byz: #c18cf5; --byz-bg: #2c1d40;
   }
 }
 :root[data-theme="dark"] {
@@ -30,6 +32,7 @@
   --ph-keys: #a487e6; --ph-collecting: #58a0ee; --ph-survivors: #3cc4b6; --ph-aggregated: #eca93a;
   --ph-committed: #4cc47c; --ph-aborted: #ff6b6a; --fault: #ff6b6a; --fault-fill: rgba(255, 107, 106, .16);
   --grid: #2b323d; --shadow: none;
+  --byz: #c18cf5; --byz-bg: #2c1d40;
 }
 * { box-sizing: border-box; }
 html { color-scheme: light dark; }
@@ -73,6 +76,9 @@ section h2 .note { font-size: 14px; font-weight: 400; color: var(--muted); }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .chip { border: 1px solid var(--line); background: var(--soft); border-radius: 8px; padding: 2px 8px; font-size: 14px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .chip.ok { background: var(--ok-bg); border-color: var(--ok); } .chip.bad { background: var(--bad-bg); border-color: var(--bad); } .chip.dup { background: var(--idle-bg); }
+.chip.mal { border: 2px solid var(--byz); } .chip.mal b { color: var(--byz); margin-right: 3px; }
+.chip.mal.active { box-shadow: inset 0 0 0 999px var(--byz-bg); }
+.byznote { color: var(--byz); font-weight: 600; }
 
 /* timeline & charts */
 .legend { display: flex; flex-wrap: wrap; gap: 6px 16px; margin: 0 0 6px; font-size: 14px; color: var(--muted); }
@@ -132,6 +138,7 @@ select { font: inherit; font-size: 14px; background: var(--panel); color: var(--
   <section class="c7"><h2>Round timeline <span class="note">phases per round; red bands are injected faults</span></h2>
     <div class="legend" id="legend"></div><div id="timeline"></div></section>
   <section class="c7"><h2>Accuracy <span class="note" id="accnote"></span></h2>
+    <div class="legend" id="acclegend"></div>
     <div class="charts"><div id="acc_round"></div><div id="acc_time"></div></div></section>
   <section class="c5"><h2>Submissions <span class="note">all rounds</span></h2><div id="subs"></div></section>
   <section class="c7"><h2>Checkers <span class="sumline" id="checksum"></span></h2><div class="checks" id="checks"></div></section>
@@ -219,6 +226,10 @@ function renderTiles() {
     ["Raft term", c.term ?? 0], ["Commit index", c.commit_index ?? 0], ["Elections", c.elections ?? 0],
     ["Faults active", (c.faults_active || []).length], ["Events", c.events ?? 0],
   ];
+  if (c.attack) {
+    const asr = [...(S.accuracy || [])].reverse().find((p) => p.asr != null);
+    tiles.splice(3, 0, ["Backdoor ASR", `<span class="byznote">${asr ? pct(asr.asr) : "-"}</span> <small>${(c.attack.malicious || []).length} attackers</small>`]);
+  }
   $("tiles").innerHTML = tiles.map(([k, v]) => `<div class="tile"><div class="k">${k}</div><div class="v">${v}</div></div>`).join("");
   $("runid").textContent = c.run_id ? "run " + c.run_id : "";
   $("clock").textContent = S.clock === "event" ? "replay clock " + fmtT(c.now) : fmtT(nowTs());
@@ -262,8 +273,14 @@ function renderCluster() {
   if (others.length) h += `<div class="groupname">Other processes (${others.length})</div><div class="nodes">${others.map(card).join("")}</div>`;
   if (clients.length) {
     const cls = (s) => (s === "ACCEPTED" ? "ok" : /REJECT/.test(s || "") ? "bad" : s === "DUPLICATE" ? "dup" : "");
-    h += `<div class="groupname">Clients (${clients.length})</div><div class="chips">${clients.map((n) =>
-      `<span class="chip ${cls(n.status)}"${tipAttr(`${n.node}\nlast status ${n.status ?? "-"}\nround ${n.round_id ?? "-"}`)}>${esc(n.node)}${n.round_id != null ? " r" + n.round_id : ""}</span>`).join("")}</div>`;
+    const atk = (S.cluster || {}).attack, cur = (S.cluster || {}).open_round ?? Math.max(-1, ...Object.keys(S.rounds || {}).map(Number));
+    const on = !!atk && cur >= atk.start_round;
+    const nMal = clients.filter((n) => n.malicious).length;
+    h += `<div class="groupname">Clients (${clients.length})${nMal ? ` <span class="byznote">&middot; ${nMal} malicious (${esc(atk ? atk.name : "attack")}, from round ${atk ? atk.start_round : "?"}${on ? ", attacking now" : ""})</span>` : ""}</div><div class="chips">${clients.map((n) => {
+      const mal = n.malicious ? ` mal${on ? " active" : ""}` : "";
+      const tip = `${n.node}${n.malicious ? `\nMALICIOUS: ${atk ? atk.name : "attack"} from round ${atk ? atk.start_round : "?"}` : ""}\nlast status ${n.status ?? "-"}\nround ${n.round_id ?? "-"}`;
+      return `<span class="chip ${cls(n.status)}${mal}"${tipAttr(tip)}>${n.malicious ? '<b title="malicious">&#9888;</b>' : ""}${esc(n.node)}${n.round_id != null ? " r" + n.round_id : ""}</span>`;
+    }).join("")}</div>`;
   }
   $("cluster").innerHTML = h || '<div class="empty">Waiting for events...</div>';
   $("clusternote").textContent = nodes.length ? `${nodes.length} processes` : "";
@@ -330,10 +347,11 @@ function renderTimeline() {
 }
 
 /* ------------------------------------------------------------ accuracy */
-function lineChart(el, pts, xfmt, xlabel, intX) {
+function lineChart(el, pts, xfmt, xlabel, intX, extra) {
   const W = Math.max(el.clientWidth, 260), H = 220, l = 48, r = 14, t = 14, b = 34;
   if (!pts.length) { el.innerHTML = `<div class="empty">${esc(xlabel)}: no accuracy yet.</div>`; return; }
-  let xs = pts.map((p) => p.x), ys = pts.map((p) => p.y);
+  const p2 = (extra && extra.pts) || [];
+  let xs = pts.map((p) => p.x), ys = pts.map((p) => p.y).concat(p2.map((p) => p.y));
   let x0 = Math.min(...xs), x1 = Math.max(...xs); if (x1 === x0) x1 = x0 + 1;
   let y0 = Math.max(0, Math.min(...ys) - 0.03), y1 = Math.min(1, Math.max(...ys) + 0.03); if (y1 - y0 < 0.1) { y0 = Math.max(0, y1 - 0.1); }
   const X = (v) => l + ((v - x0) / (x1 - x0)) * (W - l - r), Y = (v) => t + (1 - (v - y0) / (y1 - y0)) * (H - t - b);
@@ -342,6 +360,15 @@ function lineChart(el, pts, xfmt, xlabel, intX) {
   for (let i = 0; i <= 4; i++) { const v = y0 + ((y1 - y0) * i) / 4, y = Y(v); g += `<line class="grid" x1="${l}" x2="${W - r}" y1="${y}" y2="${y}"/><text x="${l - 6}" y="${y + 4}" text-anchor="end">${(100 * v).toFixed(yd)}%</text>`; }
   for (let i = 0; i <= nx; i++) { const v = x0 + ((x1 - x0) * i) / nx; g += `<text x="${X(v)}" y="${H - 14}" text-anchor="${i === nx ? "end" : i ? "middle" : "start"}">${xfmt(v)}</text>`; }
   g += `<text x="${(l + W - r) / 2}" y="${H - 1}" text-anchor="middle">${esc(xlabel)}</text>`;
+  if (extra && extra.markX != null && extra.markX >= x0 && extra.markX <= x1) {
+    const mx = X(extra.markX);
+    g += `<line x1="${mx}" x2="${mx}" y1="${t}" y2="${H - b}" stroke="var(--byz)" stroke-width="2" stroke-dasharray="5 4"${tipAttr(extra.markTip || "")}/>` +
+      `<text x="${mx + 4}" y="${t + 12}" style="fill:var(--byz)">${esc(extra.markLabel || "")}</text>`;
+  }
+  if (p2.length) {
+    g += `<polyline fill="none" stroke="var(--byz)" stroke-width="2.5" stroke-dasharray="7 4" stroke-linejoin="round" points="${p2.map((p) => X(p.x).toFixed(1) + "," + Y(p.y).toFixed(1)).join(" ")}"/>`;
+    if (p2.length <= 80) g += p2.map((p) => `<rect x="${X(p.x) - 3.5}" y="${Y(p.y) - 3.5}" width="7" height="7" fill="var(--byz)"${tipAttr(p.tip)}/>`).join("");
+  }
   g += `<polyline fill="none" stroke="var(--accent)" stroke-width="3" stroke-linejoin="round" points="${pts.map((p) => X(p.x).toFixed(1) + "," + Y(p.y).toFixed(1)).join(" ")}"/>`;
   if (pts.length <= 80) g += pts.map((p) => `<circle cx="${X(p.x)}" cy="${Y(p.y)}" r="4" fill="var(--accent)"${tipAttr(p.tip)}/>`).join("");
   const last = pts[pts.length - 1];
@@ -352,11 +379,20 @@ function renderAccuracy() {
   const byRound = new Map();
   for (const p of S.accuracy || []) byRound.set(p.round_id, p);
   const pts = [...byRound.values()].sort((a, b) => a.round_id - b.round_id);
-  const tip = (p) => `round ${p.round_id}\naccuracy ${pct(p.test_acc)}${p.test_loss != null ? "\nloss " + Number(p.test_loss).toFixed(4) : ""}\n${fmtT(p.ts)}`;
-  lineChart($("acc_round"), pts.map((p) => ({ x: p.round_id, y: p.test_acc, tip: tip(p) })), (v) => String(Math.round(v)), "round", true);
+  const tip = (p) => `round ${p.round_id}\naccuracy ${pct(p.test_acc)}${p.asr != null ? "\nbackdoor ASR " + pct(p.asr) : ""}${p.test_loss != null ? "\nloss " + Number(p.test_loss).toFixed(4) : ""}\n${fmtT(p.ts)}`;
+  const atk = (S.cluster || {}).attack, withAsr = pts.filter((p) => p.asr != null);
   const tz = pts.length ? Math.min(...pts.map((p) => p.ts)) : 0;
-  lineChart($("acc_time"), pts.map((p) => ({ x: p.ts - tz, y: p.test_acc, tip: tip(p) })), (v) => fmtDur(v), "wall time since first result");
-  $("accnote").textContent = pts.length ? `latest ${pct(pts[pts.length - 1].test_acc)} at round ${pts[pts.length - 1].round_id}` : "";
+  const startTs = atk ? (pts.find((p) => p.round_id >= atk.start_round) || {}).ts : null;
+  const mk = atk ? { markLabel: `attack from R${atk.start_round}`, markTip: `${atk.name}: clients ${(atk.malicious || []).join(", ")}\nattack from round ${atk.start_round}` } : {};
+  lineChart($("acc_round"), pts.map((p) => ({ x: p.round_id, y: p.test_acc, tip: tip(p) })), (v) => String(Math.round(v)), "round", true,
+    { pts: withAsr.map((p) => ({ x: p.round_id, y: p.asr, tip: tip(p) })), markX: atk ? atk.start_round : null, ...mk });
+  lineChart($("acc_time"), pts.map((p) => ({ x: p.ts - tz, y: p.test_acc, tip: tip(p) })), (v) => fmtDur(v), "wall time since first result", false,
+    { pts: withAsr.map((p) => ({ x: p.ts - tz, y: p.asr, tip: tip(p) })), markX: startTs != null ? startTs - tz : null, ...mk });
+  const last = pts[pts.length - 1], lastAsr = withAsr[withAsr.length - 1];
+  $("accnote").textContent = pts.length ? `latest ${pct(last.test_acc)} at round ${last.round_id}${lastAsr ? `, backdoor ASR ${pct(lastAsr.asr)}` : ""}` : "";
+  $("acclegend").innerHTML = atk || withAsr.length ? '<span><i style="background:var(--accent)"></i>clean test accuracy</span>' +
+    '<span><i style="background:var(--byz)"></i>backdoor attack success rate (asr)</span>' +
+    (atk ? '<span><i style="background:transparent;border-left:2px dashed var(--byz)"></i>attack starts</span>' : "") : "";
 }
 
 /* ------------------------------------------------------------ submissions */

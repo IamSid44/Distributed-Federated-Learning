@@ -1,11 +1,13 @@
 """Run a grid of emulation experiments from one YAML file, skipping runs that already finished.
 
     python -m dfl.grid experiments/e8/grid.yaml [--dry-run] [--list] [--shard i/n] [--seeds 0 1 2]
-        [--runner emulation|gossip|unlearning]
+        [--runner emulation|gossip|unlearning] [--only S ...] [--claim [--claim-ttl 43200]]
 
 Grid file:
     base: ../spec_base.yaml          # config the grid starts from
     name: e8                         # run names become e8_<axis values>
+    isolate: false                   # optional: true runs every entry in a fresh subprocess (memory is freed)
+    runner: gossip                   # optional default for --runner (also accepted: dfl.gossip.run, ...)
     seeds: [0]
     fixed: {clients.n: 20, ...}      # dotted overrides applied to every run
     axes:                            # every combination of one entry per axis
@@ -25,15 +27,31 @@ of that fixed order (the partition is over all runs, finished or not, so shards 
 complete); n shards together cover every run exactly once, which is how a SLURM array (one task per
 shard, scripts/slurm/array_grid.sbatch) splits a grid. --seeds replaces the grid file's seeds.
 --runner picks what executes one run: the federation emulator (default), a gossip run (dfl.gossip.run)
-or an unlearning comparison (dfl.unlearning, E12); all three share this file format.
+or an unlearning comparison (dfl.unlearning, E12); all three share this file format. Precedence:
+--runner, then the grid file's `runner:` key (a runner name, or for back-compatibility a module
+path: dfl.emulation.run / dfl.gossip.run / dfl.unlearning map to those names; any other module is
+called as main(["--config", base, "--quiet", "name=..", "seed=..", *overrides])), then emulation.
+
+--claim (opt-in) lets several processes or machines work through one grid on a shared runs/: a run
+is claimed by creating runs/_claims/<name>_s<seed>.json exclusively ({host, pid, t}) before it
+starts, and released when it ends (success or failure). A claim is stale, and is taken over, when
+its pid is dead on this same host or it is older than --claim-ttl seconds (default 12 h; a run on
+another host is only presumed dead after that). Works together with --shard (claims then only
+guard against a shard submitted twice). Without --claim nothing is written there.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import importlib
 import itertools
 import json
+import os
+import socket
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import yaml
@@ -90,11 +108,22 @@ def all_runs(grid: dict, seeds: list[int] | None = None) -> list[tuple[str, list
 
 
 RUNNERS = ("emulation", "gossip", "unlearning")
+MODULE_RUNNERS = {"dfl.emulation.run": "emulation", "dfl.gossip.run": "gossip", "dfl.unlearning": "unlearning"}
+CLAIMS = RUNS_ROOT / "_claims"
+CLAIM_TTL_S = 12 * 3600.0
+
+
+def resolve_runner(cli: str | None, grid: dict) -> str:
+    """--runner, else the grid's `runner:` key (name or module path), else emulation."""
+    r = cli or grid.get("runner") or "emulation"
+    return MODULE_RUNNERS.get(r, r)
 
 
 def run_one(runner: str, base: str, name: str, seed: int, ov: list[str]) -> None:
-    """Execute one grid entry with the chosen runner."""
-    if runner == "emulation":
+    """Execute one grid entry with the chosen runner (a RUNNERS name or a module path)."""
+    if runner not in RUNNERS:  # back-compat: a module whose main(argv) takes --config and overrides
+        importlib.import_module(runner).main(["--config", base, "--quiet", f"name={name}", f"seed={seed}", *ov])
+    elif runner == "emulation":
         emu_run.main(["--config", base, "--quiet", f"name={name}", f"seed={seed}", *ov])
     elif runner == "gossip":
         from dfl.config import load_config
@@ -105,6 +134,68 @@ def run_one(runner: str, base: str, name: str, seed: int, ov: list[str]) -> None
         from dfl.unlearning import run_seed
 
         run_seed(seed, [f"name={name}", *ov], base=base)
+
+
+def run_isolated(runner: str, base: str, name: str, seed: int, ov: list[str]) -> None:
+    """run_one in a fresh interpreter (grid key `isolate: true`): its memory (a GPU model) is freed."""
+    job = json.dumps({"runner": runner, "base": base, "name": name, "seed": seed, "ov": ov})
+    subprocess.run([sys.executable, "-u", "-m", "dfl.grid", "_one", job], check=True)
+
+
+# ---------------------------------------------------------------- claims (--claim)
+def _pid_alive(pid: int) -> bool:
+    from dfl.deploy.agent import pid_alive
+
+    return pid_alive(pid)
+
+
+def claim_path(name: str, seed: int, root: Path | None = None) -> Path:
+    return (root or CLAIMS) / f"{name}_s{seed}.json"
+
+
+def read_claim(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def is_stale(c: dict | None, ttl: float = CLAIM_TTL_S, now: float | None = None) -> bool:
+    """Unreadable, older than ttl, or its pid is dead on this host."""
+    if not c:
+        return True
+    now = time.time() if now is None else now
+    if now - float(c.get("t", 0.0)) > ttl:
+        return True
+    return c.get("host") == socket.gethostname() and not _pid_alive(int(c.get("pid", -1)))
+
+
+def try_claim(name: str, seed: int, ttl: float = CLAIM_TTL_S, root: Path | None = None) -> Path | None:
+    """Claim (name, seed); None when another live process holds it. A stale claim is taken over."""
+    path = claim_path(name, seed, root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    body = json.dumps({"host": socket.gethostname(), "pid": os.getpid(), "t": time.time()})
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            old = read_claim(path)
+            if not is_stale(old, ttl):
+                return None
+            if read_claim(path) == old:  # still the stale one: break it (a narrow race may run a run twice)
+                with contextlib.suppress(FileNotFoundError):
+                    path.unlink()
+            continue
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(body)
+        return path
+    return None
+
+
+def release(path: Path | None) -> None:
+    if path is not None:
+        with contextlib.suppress(FileNotFoundError):
+            path.unlink()
 
 
 def parse_shard(spec: str) -> tuple[int, int]:
@@ -120,18 +211,26 @@ def shard_runs(runs: list, i: int, n: int) -> list:
 
 
 def main(argv: list[str] | None = None) -> None:
+    argv = sys.argv[1:] if argv is None else list(argv)
+    if argv[:1] == ["_one"]:  # child of run_isolated
+        job = json.loads(argv[1])
+        run_one(job["runner"], job["base"], job["name"], int(job["seed"]), list(job["ov"]))
+        return
     ap = argparse.ArgumentParser()
     ap.add_argument("grid")
     ap.add_argument("--dry-run", action="store_true")
     ap.add_argument("--list", action="store_true", help="print every run (index, name, seed, done/todo) and exit")
     ap.add_argument("--shard", help="i/n: run only shard i of n (SLURM_ARRAY_TASK_ID / SLURM_ARRAY_TASK_COUNT)")
     ap.add_argument("--seeds", type=int, nargs="+", help="replace the grid file's seeds")
-    ap.add_argument("--runner", choices=RUNNERS, default="emulation")
+    ap.add_argument("--runner", choices=RUNNERS, default=None, help="default: the grid's runner: key, else emulation")
     ap.add_argument("--only", nargs="*", help="keep only runs whose name contains one of these strings")
+    ap.add_argument("--claim", action="store_true", help="claim each run in runs/_claims/ (several workers)")
+    ap.add_argument("--claim-ttl", type=float, default=CLAIM_TTL_S, help="seconds after which a claim is stale")
     a = ap.parse_args(argv)
     path = Path(a.grid)
     grid = yaml.safe_load(path.read_text())
     base = str((path.parent / grid["base"]).resolve())
+    runner = resolve_runner(a.runner, grid)
     runs = all_runs(grid, a.seeds)
     if a.only:
         runs = [r for r in runs if any(o in r[0] for o in a.only)]
@@ -141,24 +240,38 @@ def main(argv: list[str] | None = None) -> None:
         indexed = shard_runs(indexed, i, n)
     if a.list:
         for idx, (name, _, seed) in indexed:
-            print(f"{idx}	{name}	seed={seed}	{'done' if finished(name, seed) else 'todo'}")
+            state = "done" if finished(name, seed) else "todo"
+            c = read_claim(claim_path(name, seed)) if state == "todo" and a.claim else None
+            if c and not is_stale(c, a.claim_ttl):
+                state = f"claimed by {c.get('host')}:{c.get('pid')}"
+            print(f"{idx}	{name}	seed={seed}	{state}")
         return
     todo = [(n, ov, s) for _, (n, ov, s) in indexed if not finished(n, s)]
     print(f"{len(indexed)} runs in grid{f' shard {a.shard}' if a.shard else ''}, {len(todo)} still to do", flush=True)
     failures = []
     for i, (name, ov, seed) in enumerate(todo, 1):
-        print(f"[{i}/{len(todo)}] {name} seed={seed}", flush=True)
         if a.dry_run:
+            print(f"[{i}/{len(todo)}] {name} seed={seed}", flush=True)
             print("   ", " ".join(ov))
             continue
+        claim = None
+        if a.claim:
+            claim = try_claim(name, seed, a.claim_ttl)
+            if claim is None or finished(name, seed):  # another worker has it, or just finished it
+                release(claim)
+                print(f"[{i}/{len(todo)}] {name} seed={seed}: claimed elsewhere, skipped", flush=True)
+                continue
+        print(f"[{i}/{len(todo)}] {name} seed={seed}", flush=True)
         try:
-            run_one(a.runner, base, name, seed, ov)
+            (run_isolated if grid.get("isolate") else run_one)(runner, base, name, seed, ov)
         except Exception:  # one broken run must not take the rest of the grid down
             import traceback
 
             traceback.print_exc()
             failures.append(f"{name} seed={seed}")
             print(f"   FAILED: {name} seed={seed} (continuing)", flush=True)
+        finally:
+            release(claim)
     if failures:
         print(f"{len(failures)} run(s) failed: {failures}", flush=True)
         sys.exit(1)

@@ -2,6 +2,7 @@
 
     python -m dfl.deploy.experiments e5 [--trials 5] [--modes plain secagg]
     python -m dfl.deploy.experiments e0 [--seeds 0 1 2]
+    python -m dfl.deploy.experiments e11 [--seeds 0 1 2]
 
 E5  Does training survive the leader dying in every phase? For each phase, the Raft leader
     exits at that exact point of round 1 (a failpoint) and restarts from disk; one no-fault
@@ -83,15 +84,29 @@ def e0(seeds: list[int]) -> None:
             print(f"E0 seed {seed} deployment: {run_dir.name if run_dir else 'FAILED'}", flush=True)
 
 
+def e11(seeds: list[int]) -> None:
+    """Sync FedAvg vs async FedBuff as real processes under the same straggler profile."""
+    for seed in seeds:
+        for mode in ("sync", "async"):
+            name = f"e11dep_{mode}_s{seed}"
+            if finished(name):
+                continue
+            run_dir = deploy(str(ROOT / "experiments" / "e11" / f"deploy_{mode}.yaml"),
+                             [f"name={name}", f"seed={seed}"], timeout=1800)
+            print(f"E11 {name}: {run_dir.name if run_dir else 'FAILED'}", flush=True)
+
+
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("experiment", choices=["e5", "e0"])
+    ap.add_argument("experiment", choices=["e5", "e0", "e11"])
     ap.add_argument("--trials", type=int, default=5)
     ap.add_argument("--modes", nargs="+", default=["plain", "secagg"])
     ap.add_argument("--seeds", type=int, nargs="+", default=[0, 1, 2])
     a = ap.parse_args(argv)
     if a.experiment == "e5":
         e5(a.trials, a.modes)
+    elif a.experiment == "e11":
+        e11(a.seeds)
     else:
         e0(a.seeds)
 

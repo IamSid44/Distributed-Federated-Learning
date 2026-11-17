@@ -38,6 +38,13 @@ def test_staleness_discount():
     assert fedbuff.staleness_discount(7, 0.0) == 1.0
 
 
+def test_async_supports_central_dp_only():
+    # from the deploy-mode branch's mode-matrix test: distributed noise has no fixed cohort to size it for
+    with pytest.raises(ValueError, match="async"):
+        load_config(None, ["async.enabled=true", "dp.mode=distributed"])
+    load_config(None, ["async.enabled=true", "dp.mode=central", "dp.sigma=1.0"])
+
+
 def test_step_equals_fedavg_over_the_buffer(monkeypatch):
     # all four clients start at version 0 and arrive before the first step: tau = 0, so the step is the
     # sample-weighted FedAvg of their updates, exactly the synchronous rule

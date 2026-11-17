@@ -24,6 +24,9 @@ Node-local state: local_root is the per-run node directory (same string on every
   <local_root>/run    the coordinators' --run-dir                    <local_root>/logs, obs, routes
 shared_root is runs/<run_id> on the shared filesystem (collect push/merge write there).
 
+A --scenario's exact faults are compiled into every process's overrides: its `failpoints` into
+chaos.failpoints, its `byzantine` event into attack.* (dfl.chaos.scenario.compile_attack).
+
 Extra keys beyond the frozen schema (ignored by validate): endpoints {proc: {client, raft} |
 {blob}}, meta {config, overrides, scenario, replicas, roles, cfg_name, config_sha256}.
 """
@@ -129,12 +132,16 @@ def build(config: str, hosts: list[str], overrides: list[str] | None = None, *, 
     else:
         ov.append(f"deploy.coordinator={endpoints['coordinator']['client']}")
     if scenario is not None:
+        from dfl.chaos.scenario import compile_attack
         from dfl.chaos.scenario import load as load_scenario
 
         sc = load_scenario(scenario)
         if sc.failpoints:
             fps = list(base_cfg["chaos"]["failpoints"] or []) + sc.failpoints
             ov.append(f"chaos.failpoints={json.dumps(fps)}")
+        attack = compile_attack(sc)  # a `byzantine` event: exact, in every process's config
+        if attack is not None:
+            ov.append(f"attack={json.dumps(attack)}")
         ov.append(f"chaos.scenario={_q(Path(scenario).as_posix())}")
     cfg = load_config(config, ov)
     run_id = f"{stamp}_{cfg['name']}_{config_hash(cfg)[:8]}"

@@ -1,4 +1,4 @@
-# E13 part 2: the same compressors on the gossip exchange (CHOCO-gossip, sync D-PSGD only).
+# E13 (gossip side): the same compressors on the gossip exchange (CHOCO-gossip, sync D-PSGD only).
 # CIFAR-10, Dirichlet(0.5), N = 16 nodes on a 4x4 torus, 300 steps of 5 local SGD steps, 3 seeds.
 # Each node keeps a public copy x_hat_i and sends only C(x_i - x_hat_i); the receiver adds it to its copy
 # of x_hat_i; consensus step x_i += gamma * sum_j W_ij (x_hat_j - x_hat_i). CHOCO already carries the
@@ -9,7 +9,7 @@
 # Hardware: GPU cluster; 9 compressors + 3 gamma extras, x 3 seeds = 36 runs of N = 16, a few minutes
 # each with emulation.batched.
 #   python -m dfl.gossip.run --config experiments/e13/compress_gossip.yaml [--dry-run]
-#   python analysis/e13_compress.py
+#   python analysis/e13.py
 base: ../cifar_base.yaml
 name: e13_cgossip
 seeds: [0, 1, 2]

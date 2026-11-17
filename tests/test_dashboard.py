@@ -99,3 +99,24 @@ def test_merge_diffs():
     assert m["seq"] == 2 and [e["n"] for e in m["events"]] == [1, 2]
     assert m["set"]["cluster"] == {"x": 2} and m["set"]["rounds"] == {"0": {"p": 2}, "1": {"p": 3}}
     assert m["append"]["accuracy"] == [1, 2]
+
+
+def test_malicious_clients_and_asr_series():
+    """The attacker overlay: the malicious set from the run config, ASR from the metrics rows."""
+    from dfl.config import load_config
+
+    cfg = load_config(None, ["clients.n=6", 'attack={"name": "backdoor", "clients": [1, 4], "start_round": 2}'])
+    state = LiveState(LiveChecks(k=2, replicas=1), clock="event", cfg=cfg)
+    col = Collector(state)
+    for e in round_events():
+        col.ingest(e)
+    col.ingest(ev("audit", 110, round_id=0, client_id="c004", status="ACCEPTED", t=110, term=1, fence_term=1))
+    d = col.ingest(ev("metrics", 111, round_id=1, outcome="commit", test_acc=0.7, asr=0.42))
+    snap = state.snapshot()
+    assert snap["cluster"]["attack"] == {"name": "backdoor", "start_round": 2, "malicious": ["c001", "c004"]}
+    assert snap["nodes"]["c004"].get("malicious") and not snap["nodes"]["c0"].get("malicious")
+    assert d["append"]["accuracy"][0]["asr"] == 0.42 and snap["rounds"]["1"]["asr"] == 0.42
+    assert snap["accuracy"][0]["asr"] is None  # round 0 logged no ASR
+    assert LiveState().snapshot()["cluster"]["attack"] is None
+    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert "malicious" in page and "asr" in page

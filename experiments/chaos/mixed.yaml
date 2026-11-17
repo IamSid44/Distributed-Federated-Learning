@@ -1,0 +1,32 @@
+# 50 rounds under a mixed scenario keyed on rounds and phases: every checker green, and a second
+# run of the same scenario reproduces the same final model hash (C10 across the two runs).
+#   python -m dfl.deploy.local --config experiments/e5/base.yaml --replicas 3 --hosts 3 \
+#       --scenario experiments/chaos/mixed.yaml name=chaos_mixed rounds=50 deploy.client_device=cpu
+#   (run it twice, then)  python -m dfl.checkers.post runs/<first> runs/<second>
+# Leader exits at a phase are failpoints (exact, compiled into the config); the other faults are
+# injected by the engine on the chaos proxies (at_phase: a poll interval after the leader logs it).
+name: mixed
+seed: 50
+failpoints:
+  - {round: 8, point: after_aggregated}     # leader dies mid-round
+  - {round: 27, point: after_committed}     # leader dies right after a commit
+  - {round: 33, point: after_open}          # leader dies right after opening a round
+timeline:
+  - at_round: 3                             # a slow, jittery uplink for one client
+    action: netem
+    src: proc:client4
+    params: {delay_ms: 2000, jitter_ms: 500}
+  - at_phase: {round: 14, phase: collecting}   # leader cut off from the other replicas while collecting
+    action: partition
+    target: leader
+    for: 20
+  - at_round: 22                            # a bandwidth-starved client
+    action: netem
+    src: proc:client2
+    params: {rate_kbit: 4000}
+  - at_round: 38
+    action: heal
+  - at_round: 42                            # a client crashes for good
+    action: kill
+    target: proc:client1
+    restart_after: never

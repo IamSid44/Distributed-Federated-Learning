@@ -6,6 +6,8 @@ central DP), cond clean | faulty (10% of jobs lost, one client crashes). Older r
 as clean.
 
     python analysis/e11.py   ->  figures/e11_async_vs_sync.png, figures/e11_summary.csv
+                                 figures/e11_deploy.png, figures/e11_deploy_summary.csv (real processes:
+                                 python -m dfl.deploy.experiments e11, runs e11dep_<sync|async>_s<seed>)
 """
 
 from __future__ import annotations
@@ -34,7 +36,8 @@ def split_name(name: str) -> tuple[str, str]:
     return (head, tail) if tail in CONDS else (rest, "clean")
 
 
-def main() -> None:
+def emulated() -> bool:
+    """The emulation grid (simulated clock). False if no run has finished."""
     rows, curves, hists = [], [], {}
     for d in RUNS.glob("*_e11_*"):
         if not (d / "meta.json").exists():
@@ -69,7 +72,7 @@ def main() -> None:
         curves.append(ev[["sim_clock_s", "test_acc"]].assign(method=method, cond=cond, seed=cfg["seed"]))
     df = pd.DataFrame(rows)
     if df.empty:
-        raise SystemExit("no finished E11 runs")
+        return False
     FIGS.mkdir(exist_ok=True)
     summary = df.groupby(["cond", "method"]).mean(numeric_only=True).drop(columns="seed").reset_index()
     summary["n_seeds"] = df.groupby(["cond", "method"]).size().to_numpy()
@@ -107,6 +110,59 @@ def main() -> None:
     fig.suptitle("E11: async FedBuff vs sync FedAvg under the same speed and fault profile")
     fig.tight_layout()
     fig.savefig(FIGS / "e11_async_vs_sync.png", dpi=150)
+    plt.close(fig)
+    return True
+
+
+def deployed() -> bool:
+    """The same comparison as real processes through Raft: accuracy against wall clock."""
+    rows, curves = [], []
+    for d in RUNS.glob("*_e11dep_*_deploy_*"):
+        if not (d / "meta.json").exists():
+            continue
+        cfg = yaml.safe_load((d / "config.yaml").read_text())
+        mode = "async" if cfg["async"]["enabled"] else "sync"
+        m = pd.read_json(d / "metrics.jsonl", lines=True)
+        if "outcome" in m:
+            m = m[m["outcome"] == "commit"]
+        m = m.dropna(subset=["test_acc"]) if "test_acc" in m else m.iloc[:0]
+        if m.empty:
+            continue
+        row = {"mode": mode, "seed": cfg["seed"], "final_acc": float(m.test_acc.iloc[-1]),
+               "wall_s": float(m.wall_clock_s.iloc[-1]), "server_steps": len(m)}
+        for t in TARGETS:
+            hit = m[m.test_acc >= t]
+            row[f"time_to_{t:.0%}"] = float(hit.wall_clock_s.iloc[0]) if len(hit) else np.nan
+        rows.append(row)
+        curves.append(m[["wall_clock_s", "test_acc"]].assign(mode=mode, seed=cfg["seed"]))
+    if not rows:
+        return False
+    FIGS.mkdir(exist_ok=True)
+    df = pd.DataFrame(rows)
+    summary = df.groupby("mode").mean(numeric_only=True).drop(columns="seed").reset_index()
+    summary.to_csv(FIGS / "e11_deploy_summary.csv", index=False)
+    print(summary.round(3).to_string(index=False))
+    cur = pd.concat(curves)
+    fig, ax = plt.subplots(figsize=(7, 4.2))
+    for mode, color in (("sync", "tab:blue"), ("async", "tab:red")):
+        for i, (_, s) in enumerate(cur[cur["mode"] == mode].groupby("seed")):
+            ax.plot(s.wall_clock_s, s.test_acc, color=color, alpha=0.7, label=mode if i == 0 else None)
+    for t in TARGETS:
+        ax.axhline(t, color="grey", ls=":", lw=1)
+    ax.set(xlabel="wall clock (s), 10 client processes + 3 Raft replicas", ylabel="test accuracy",
+           ylim=(0.9, 1.0), title="E11 deployed: sync FedAvg vs async FedBuff (4 stragglers), 3 seeds")
+    ax.grid(alpha=0.3)
+    ax.legend()
+    fig.tight_layout()
+    fig.savefig(FIGS / "e11_deploy.png", dpi=150)
+    plt.close(fig)
+    return True
+
+
+def main() -> None:
+    emu, dep = emulated(), deployed()  # either may be missing; both are written when present
+    if not (emu or dep):
+        raise SystemExit("no finished E11 runs (e11_* emulation grid, e11dep_* deployments)")
 
 
 if __name__ == "__main__":

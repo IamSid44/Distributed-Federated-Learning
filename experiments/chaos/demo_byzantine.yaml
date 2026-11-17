@@ -1,0 +1,12 @@
+# Live demo, act 4 deployed: 20% of the clients (seeded pick, dfl.plugins.attacks.malicious_indices;
+# the dashboard marks the same ones) plant a backdoor trigger from round 2 on, boosted x3. Not a
+# runtime fault: the planner compiles it into attack.* of every process's config, so it starts at
+# exactly that round on every run. Rounds 0-1 are clean, so the ASR line starts near 0.
+name: demo_byzantine
+seed: 4
+timeline:
+  - at_round: 2
+    action: byzantine
+    attack: backdoor
+    fraction: 0.2
+    params: {boost: 3.0}

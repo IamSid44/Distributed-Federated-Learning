@@ -33,6 +33,12 @@ axes:
     f10: {attack.fraction: 0.1}
     f20: {attack.fraction: 0.2}
     f30: {attack.fraction: 0.3}
+extra_axes:
+  attack:
+    # ALIE with the paper's z (from N and the number of attackers) is small here (about 0.13 on MNIST),
+    # so its update sits almost on the benign mean and does nothing; these show where a larger z bites.
+    aliez1: {attack.name: alie, attack.params: {z: 1.0}}
+    aliez2: {attack.name: alie, attack.params: {z: 2.0}}
 extra:  # clean baselines: the accuracy each defense costs with no attacker at all
   - {defense: fedavg, attack: none, frac: f0}
   - {defense: median, attack: none, frac: f0}
@@ -41,3 +47,17 @@ extra:  # clean baselines: the accuracy each defense costs with no attacker at a
   - {defense: multikrum, attack: none, frac: f0}
   - {defense: normclip, attack: none, frac: f0}
   - {defense: fltrust, attack: none, frac: f0}
+  - {defense: fedavg, attack: aliez1, frac: f20}
+  - {defense: median, attack: aliez1, frac: f20}
+  - {defense: trimmed, attack: aliez1, frac: f20}
+  - {defense: krum, attack: aliez1, frac: f20}
+  - {defense: multikrum, attack: aliez1, frac: f20}
+  - {defense: normclip, attack: aliez1, frac: f20}
+  - {defense: fltrust, attack: aliez1, frac: f20}
+  - {defense: fedavg, attack: aliez2, frac: f20}
+  - {defense: median, attack: aliez2, frac: f20}
+  - {defense: trimmed, attack: aliez2, frac: f20}
+  - {defense: krum, attack: aliez2, frac: f20}
+  - {defense: multikrum, attack: aliez2, frac: f20}
+  - {defense: normclip, attack: aliez2, frac: f20}
+  - {defense: fltrust, attack: aliez2, frac: f20}

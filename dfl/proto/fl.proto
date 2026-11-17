@@ -149,6 +149,7 @@ message SubmitUpdateRequest {
   bytes signature = 7;         // reserved
   uint64 bytes_down = 8;       // this round: model blob fetched by the client
   uint64 bytes_up = 9;         // this round: update blob uploaded by the client
+  uint64 base_round = 10;      // async (FedBuff): the round whose model the update was trained from
 }
 
 message SubmitAck {
@@ -268,6 +269,8 @@ message UpdateAccepted {
   uint64 n_samples = 4;
   double weight = 5;
   int64 arrival_ms = 6;        // leader wall clock at acceptance; lets a new leader rebuild deadline history
+  uint64 base_round = 7;       // async (FedBuff): the round whose model it was trained from; the leader
+                               // discounts the update by s(tau), tau = rounds committed since then
 }
 
 message SurvivorsCommitted {   // U2 and U1 \ U2 per group; unmasking may start only after this commits

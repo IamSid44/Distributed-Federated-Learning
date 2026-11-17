@@ -1,0 +1,41 @@
+# E14 crash study (from the deploy-mode branch's swim / oracle / none comparison): what failure detection
+# buys when 3 of 16 gossip nodes crash at once. D-PSGD (sync) on a 4x4 torus, MNIST, small CNN,
+# Dirichlet(0.5), 40 steps of 100 local SGD steps, nodes 2, 7 and 12 crash at step 15 and never return.
+# The topology is not rewired (neighbours just drop a node once it is declared dead).
+#   detect: how many steps membership takes to declare the crash. d0 = oracle (instant), d2 = SWIM
+#           (period 1 s, timeout 0.2 s, suspicion ~3 s against 2 s steps; dfl.gossip.swim_sim measures it),
+#           d4 = SWIM under 5% message loss, never = no detector.
+#   mix:    stale = a crashed neighbour's last model stays in the average until it is declared dead
+#           (gossip.stale_mix; that branch's semantics), timeout = exchanges with it time out and the
+#           weight stays on the sender (our default).
+#   python -m dfl.grid experiments/e14/crash.yaml --runner gossip [--dry-run]
+#   python analysis/e14.py   ->  figures/e14_crash.png, e14_crash.csv
+# Hardware: CPU or GPU; 4 detectors x 2 mixing rules x 3 seeds = 24 runs of 16 MNIST nodes.
+base: ../spec_base.yaml
+name: e14_crash
+seeds: [0, 1, 2]
+fixed:
+  clients.n: 16
+  split.kind: dirichlet
+  split.alpha: 0.5
+  round.cohort_size: null
+  round.min_participants: 1
+  train.model: small_cnn
+  train.lr: 0.05
+  eval.every: 3
+  gossip.mode: sync
+  gossip.topology: torus
+  gossip.steps: 40
+  gossip.local_steps: 100
+  gossip.rewire: false
+  gossip.eval_nodes: 4
+  gossip.churn.events: [{step: 15, leave: [2, 7, 12]}]
+axes:
+  detect:
+    d0: {gossip.detect_steps: 0}
+    d2: {gossip.detect_steps: 2}
+    d4: {gossip.detect_steps: 4}
+    never: {gossip.detect_steps: 100000}
+  mix:
+    stale: {gossip.stale_mix: true}
+    timeout: {gossip.stale_mix: false}

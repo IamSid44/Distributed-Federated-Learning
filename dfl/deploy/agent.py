@@ -20,6 +20,9 @@ Control API: JSON over TCP, one request object per line, one reply object per li
   {"op": "clear_rule", "key": K | null, "dst_names": .., "ports": ..}   (null key: all but baseline)
   {"op": "kill", "name": P, "restart_after": s | null}  null: per policy; < 0: stay down
   {"op": "pause" | "resume" | "restart" | "start", "name": P}
+  {"op": "events", "pos": {dir: B} | null, "kinds": [..] | null}   coordinator events of this node's coord
+      procs (<run dir>/coordinator_events.jsonl) after byte B of each -> {"ok", "pos": {dir: B'}, "events": [..]}
+      (complete lines only; the chaos engine's at_phase source)
   {"op": "shutdown"}                                   stop every process, then exit
 Kill is SIGKILL (TerminateProcess on Windows); pause/resume are SIGSTOP/SIGCONT on POSIX and
 NtSuspendProcess/NtResumeProcess on Windows.
@@ -78,6 +81,43 @@ def find_host(plan: dict, host: str = "auto") -> str:
             if n == h or n.split(".")[0] == h.split(".")[0]:
                 return h
     raise SystemExit(f"cannot tell which plan host this is ({names}); pass --host")
+
+
+def coord_run_dirs(plan: dict, host: str) -> list[Path]:
+    """--run-dir of every coordinator proc of `host` (deduplicated, in plan order)."""
+    out: list[Path] = []
+    for n in plan["nodes"]:
+        if n["host"] != host:
+            continue
+        for p in n["procs"]:
+            argv = p["argv"]
+            if p["role"] == "coord" and "--run-dir" in argv[:-1]:
+                d = Path(argv[argv.index("--run-dir") + 1])
+                if d not in out:
+                    out.append(d)
+    return out
+
+
+def read_events(path: Path, pos: int, kinds: list[str] | None = None, limit: int = 1 << 20) -> tuple[int, list]:
+    """JSON lines of `path` from byte `pos` (complete lines only, at most ~`limit` bytes): (next pos, records
+    whose `event` is in `kinds`, or all of them). Binary offsets, so line endings never shift them."""
+    if not path.exists():
+        return pos, []
+    out, start = [], pos
+    with path.open("rb") as f:
+        f.seek(pos)
+        for raw in f:
+            if not raw.endswith(b"\n"):
+                break  # a line still being written
+            pos += len(raw)
+            if raw.strip():
+                with contextlib.suppress(ValueError):
+                    rec = json.loads(raw)
+                    if kinds is None or rec.get("event") in kinds:
+                        out.append(rec)
+            if pos - start >= limit:
+                break
+    return pos, out
 
 
 # ------------------------------------------------------------------ process control (portable)
@@ -480,6 +520,15 @@ class Agent:
             for lp in hit:
                 lp.clear_rule(req.get("key"))
             return {**ok, "ports": [lp.listen_port for lp in hit]}
+        if op == "events":
+            dirs = coord_run_dirs(self.plan, self.host)
+            pos = dict(req.get("pos") or {}) if isinstance(req.get("pos"), dict) else {}
+            evs: list = []
+            for d in dirs:
+                key = d.as_posix()
+                pos[key], got = read_events(d / "coordinator_events.jsonl", int(pos.get(key, 0)), req.get("kinds"))
+                evs += got
+            return {**ok, "pos": pos, "events": evs}
         if op == "shutdown":
             await self.shutdown()
             return {**ok, "bye": True}

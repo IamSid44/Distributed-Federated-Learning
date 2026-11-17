@@ -1,0 +1,44 @@
+# OPTIONAL extra, Linux with root (Docker) only; not usable on SLURM (no Docker or root there: use
+# scripts/slurm/deploy.sbatch). Without Docker, run the same commands natively: python -m dfl.deploy.lan.
+#
+# A multi-machine deployment in containers, driven by the same plan / agent / chaos-proxy path as
+# every other deployment. Host networking (Linux only), so the plan's real IPs and ports are used.
+#
+#   once, on any machine (writes runs/_plans/lan.json and prints the roles):
+#     python -m dfl.deploy.lan plan --config experiments/e1/iid.yaml --hosts IP_A IP_B IP_C \
+#         --out runs/_plans/lan.json [--scenario experiments/chaos/smoke.yaml] [key=value ...]
+#   copy runs/_plans/lan.json to every machine (same commit), then on each machine X:
+#     HOST=IP_X docker compose -f deploy/docker/compose.yaml --profile agent up -d --build
+#   on machine A, once all agents are up (plays the scenario, stops everything at the end):
+#     SCENARIO=experiments/chaos/smoke.yaml docker compose -f deploy/docker/compose.yaml --profile driver up
+#   afterwards: python -m dfl.deploy.collect push / merge and dfl.checkers.post (see dfl/deploy/lan.py).
+#
+# Variables: HOST (this machine's address in the plan), PLAN (default runs/_plans/lan.json),
+# SCENARIO (driver; default: the plan's), DASH_PORT (default 8080), DATA_DIR / RUNS_DIR (host folders).
+x-common: &common
+  build: {context: ../.., dockerfile: deploy/docker/Dockerfile}
+  image: dfl:latest
+  network_mode: host
+  working_dir: /app
+  volumes: ["${DATA_DIR:-../../datasets}:/app/datasets", "${RUNS_DIR:-../../runs}:/app/runs"]
+  environment:
+    DFL_DATA: /app/datasets
+    SCENARIO: ${SCENARIO:-}
+services:
+  prepare:                       # one-shot: this machine's client data (shards / FedLoRA text caches)
+    <<: *common
+    profiles: [agent]
+    command: python -m dfl.deploy.lan prepare --plan ${PLAN:-runs/_plans/lan.json}
+  agent:                         # this machine's share of the plan; restarts crashed replicas
+    <<: *common
+    profiles: [agent]
+    depends_on: {prepare: {condition: service_completed_successfully}}
+    command: python -m dfl.deploy.agent --plan ${PLAN:-runs/_plans/lan.json} --host ${HOST:?set HOST to this machine's address in the plan}
+  driver:                        # machine A only: chaos engine, then shuts every agent down
+    <<: *common
+    profiles: [driver]
+    command: ["sh", "-c", "exec python -m dfl.deploy.slurm drive --plan ${PLAN:-runs/_plans/lan.json} $${SCENARIO:+--scenario \"$$SCENARIO\"}"]
+  dashboard:                     # machine A only: http://IP_A:8080/
+    <<: *common
+    profiles: [driver]
+    command: python -m dfl.obs.dashboard --plan ${PLAN:-runs/_plans/lan.json} --listen 0.0.0.0:${DASH_PORT:-8080}
