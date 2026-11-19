@@ -1,0 +1,30 @@
+,value
+rounds_committed,200.0
+rounds_aborted,3.0
+wall_s,1197.3
+leader_terms,24.0
+highest_term,56.0
+leader_faults,11.0
+follower_pauses,10.0
+client_kills,27.0
+elections_after_follower_pause,7.0
+elections_other,0.0
+round_s_clean_median,2.93
+round_s_clean_p95,4.07
+round_s_squeeze_median,3.79
+round_s_with_client_kill_median,3.48
+deadline_s,30.0
+round_s_with_leader_fault_median,3.14
+new_leader_s_median,1.29
+new_leader_s_max,7.42
+leader_fault_to_commit_s_median,14.39
+data_MB_per_round,30.26
+client_ctrl_kB_per_round,68.1
+raft_log_kB_per_replica,627.5
+raft_log_B_per_round,3138.0
+ctrl_share_of_traffic_pct,0.23
+phase_s_median[open],0.02
+phase_s_median[key exchange],1.309
+phase_s_median[training + upload],1.105
+phase_s_median[survivors + unmask + aggregate],0.469
+phase_s_median[commit],0.048

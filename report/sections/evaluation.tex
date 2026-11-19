@@ -1,0 +1,874 @@
+\section{Evaluation}\label{sec:evaluation}
+
+Every result below was measured on the merged code with all fixes of
+Section~\ref{sec:impl-audit}, on 18--19 November 2026, on the SLURM CPU cluster and a GPU server.
+Numbers are means over three seeds (seeds 0, 1, 2) unless stated; the exceptions are the E10 0.5B
+sweep (one seed, a scouting sweep), the E10 flat-adapter grid (two seeds), E7 (deterministic cost
+measurements, one run per point; abort rates over 50 rounds per cell), E5 (five trials per point) and
+SWIM (five seeds). MNIST results are the specification baseline the proposal asked for; because MNIST
+turned out too easy to separate methods, CIFAR-10~\cite{krizhevsky2009} (and FEMNIST~\cite{caldas2018leaf}
+for E1) carry the headline comparisons. Simulated times come from the emulator's clock; deployed
+times are wall-clock times on a shared cluster.
+
+% ------------------------------------------------------------------------------------------------
+\subsection{Emulation and deployment agree (E0)}\label{sec:eval-e0}
+
+The same config and seed, once in-process and once as 10 processes over gRPC (3 Raft replicas,
+2 blob nodes, 5 clients), give \textbf{bit-identical final models for all 3 seeds}: identical
+SHA-256 and a maximum weight difference of 0.0 (Figure~\ref{fig:e0}). The rerun on the merged code
+(SLURM CPU nodes, 18 November) is still bit-identical for all 3 seeds, with final accuracy
+99.34 / 99.29 / 99.26\%. Because of this, the large sweeps (E6, E8, E9, E13) run in emulation
+without hand-waving about transfer; E10 repeats the test on a language model
+(Section~\ref{sec:eval-e10}).
+
+The scope is plain FedAvg, IID, 20 rounds, no faults. Bit-identity needs the same floating-point
+reduction order on both sides: the same device (the E0 config pins \code{device: cpu}, and deployed
+clients train on the CPU by default) and matching intra-op thread counts (each deployed client
+process limits itself to $\mathit{cpu\_count}/(N+1)$ threads, fewer than the single emulation process
+gets by default), so a rerun on other hardware must keep both matched.
+\code{python -m dfl.exp E0} remains the regression check.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.5\linewidth]{e0_modes.png}
+\caption{E0: accuracy per round in emulation and in deployment; the curves coincide and the final
+model hashes are identical for all three seeds.}\label{fig:e0}
+\end{figure}
+
+% ------------------------------------------------------------------------------------------------
+\subsection{Specification experiments (E1--E4)}\label{sec:eval-spec}
+
+The specification setup is MNIST with the CNN of McMahan et~al.~\cite{mcmahan2017} (1.66M
+parameters), $N=5$ clients, $K=3$, $E=2$ local epochs, $B=32$, $\eta=0.05$, 50 rounds, 3 seeds.
+
+\paragraph{MNIST is too easy for this setup.} Every split reaches 98--99\%, and the largest gap to
+centralized training is 1.2 points (two-class), so most method differences sit inside the seed
+spread. With $N=5$ and every client selected every round, non-IID effects are barely visible, and
+$K$ never exercises partial participation (it matters only once clients drop out or straggle, E4).
+The ``95\% of centralized'' target is met trivially by every split. We therefore reran E1--E4 on
+CIFAR-10 ($N=100$, cohort 20 per round, $K=14$, GroupNorm CNN; E4 uses $N=50$) and E1 on FEMNIST
+(natural writer split), where the effects are visible. The CIFAR-10 results are the headline; the
+MNIST results remain as the specification baseline.
+
+\paragraph{E1: FedAvg against centralized training} (Table~\ref{tab:e1}, Figure~\ref{fig:e1}). On
+CIFAR-10, label skew costs up to 13.5 points, and only IID stays within 95\% of centralized. On
+FEMNIST, real feature skew (the natural writer split) costs 4 points. On MNIST, FedAvg matches
+centralized training on IID data and loses little under moderate skew; the cost appears only at
+strong skew ($\alpha=0.1$, one seed 98.77\%) and with two classes per client. Bytes per round are
+exactly $2\cdot P\cdot 4\,\mathrm{B}\cdot|\Sel| = 66.5$\,MB, as predicted.
+
+\begin{table}[htbp]
+\centering\small
+\caption{E1: final test accuracy (\%) by data split.}\label{tab:e1}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+split & MNIST & CIFAR-10 & FEMNIST \\
+\midrule
+centralized & 99.30 & 78.6 & 85.3 \\
+IID & 99.27 & 76.6 & 85.9 \\
+Dirichlet $\alpha=1.0$ & 99.24 & 74.9 & --- \\
+Dirichlet $\alpha=0.5$ & 99.22 & 73.9 & --- \\
+Dirichlet $\alpha=0.1$ & 98.96 & 68.9 & --- \\
+two classes per client & 98.14 & 65.1 & --- \\
+natural writer split & --- & --- & 82.0 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\begin{minipage}{0.325\linewidth}\includegraphics[width=\linewidth]{e1_accuracy.png}\end{minipage}\hfill
+\begin{minipage}{0.325\linewidth}\includegraphics[width=\linewidth]{cifar_e1_accuracy.png}\end{minipage}\hfill
+\begin{minipage}{0.325\linewidth}\includegraphics[width=\linewidth]{femnist_e1_accuracy.png}\end{minipage}
+\caption{E1: accuracy per round for each split on MNIST (left), CIFAR-10 (centre) and FEMNIST
+(right).}\label{fig:e1}
+\end{figure}
+
+\paragraph{E2: sample weighting and FedProx} (Figure~\ref{fig:e2}). The proposal expected both to
+partly close the non-IID gap; neither does. On CIFAR-10, all variants end at 66.6--67.3\% under
+$\alpha=0.1$ and 75.6--76.4\% under quantity skew; unweighted FedProx with $\mu=0.1$ is lowest in
+both ($-0.6$ points). On MNIST, under quantity skew, label skew ($\alpha=0.1$) and two-class splits,
+weighting by $n_k$ versus uniform changes final accuracy by under 0.1 points; FedProx with
+$\mu=0.01$ matches FedAvg, and $\mu=0.1$ is worse everywhere ($-0.4$ points under two-class skew)
+because it holds clients close to a global model that is itself far from their optimum.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.75\linewidth]{cifar_e2_weighting_fedprox.png}
+\caption{E2 on CIFAR-10: sample weighting and FedProx under label and quantity skew.}\label{fig:e2}
+\end{figure}
+
+\paragraph{E3: local epochs trade computation for communication} (Figure~\ref{fig:e3}). On CIFAR-10
+IID data, 70\% accuracy takes 127 rounds (3.8\,GB) at $E=1$ and 32 rounds (0.96\,GB) at $E=10$.
+Under $\alpha=0.5$ the saving shrinks (168 to 52 rounds) and costs $3\times$ the computation (516
+versus 168 epochs of local work). Final accuracy peaks at $E=2$ (75.9\% IID, 73.7\% at
+$\alpha=0.5$) and falls slightly for larger $E$: client drift. On MNIST IID data, 99\% takes 6
+rounds (399\,MB) at $E=1$ but 2 rounds (133\,MB) at $E=10$: $3\times$ fewer bytes for $3\times$ more
+computation. Under two-class skew more local epochs buy nothing there: 97\% takes about 14 rounds
+whatever $E$ is, and 98\% is never reached, because local models drift apart and the extra epochs
+are spent drifting.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.8\linewidth]{cifar_e3_local_epochs.png}
+\caption{E3 on CIFAR-10: rounds and bytes to a target accuracy against local epochs $E$ (the MNIST
+version is \code{e3\_local\_epochs.png}).}\label{fig:e3}
+\end{figure}
+
+\paragraph{E4: stragglers, crashes and minimum participation} (Figure~\ref{fig:e4}). On CIFAR-10
+with $K=10$ or 14 out of a cohort of 20, $3\times$ and $5\times$ stragglers and 10\% crashes cost at
+most 1 point and every round commits. At $K=18$ the margin is gone: with $5\times$ stragglers 230
+rounds abort, the simulated run takes 555\,s instead of 116\,s, only 86--93 of 100 rounds commit, and
+one seed in three stalls. On MNIST, a $3\times$ or $5\times$ straggler doubles the time to 30 rounds
+(450\,s versus 215\,s, simulated) at unchanged accuracy: a round closes early only when the whole
+cohort is in, so a straggler holds every round to its deadline and is then discarded as late. With
+$K=4$ of 5, a straggler plus a crash leaves only 3 timely clients: with a $3\times$ straggler,
+deadline extensions still let all 30 rounds commit, but the run stretches to 537\,s; with a
+$5\times$ straggler liveness is lost (rounds keep aborting and the run stalls after 10 commits).
+\textbf{Safety is never violated}: an aborted round changes nothing. The remedy is over-selection or
+asynchrony (E11, Section~\ref{sec:eval-e11}).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth]{cifar_e4_stragglers.png}
+\caption{E4 on CIFAR-10: stragglers, crashes, deadline extension and minimum participation $K$
+(simulated clock; the MNIST version is \code{e4\_stragglers.png}).}\label{fig:e4}
+\end{figure}
+
+% ------------------------------------------------------------------------------------------------
+\subsection{Fault tolerance (E5, chaos and the integration run)}\label{sec:eval-ft}
+
+\subsubsection{E5: kill the leader in every phase}\label{sec:eval-e5}
+
+Three replicas on SLURM CPU nodes; the leader is killed at each of the eight failpoints of
+Figure~\ref{fig:lifecycle} (before/after opening, during SecAgg key exchange, while collecting,
+after the deadline, during unmasking, after aggregating, after committing). For each point and each
+mode (plain: 6 points, SecAgg: 8), 5 trials, plus 5 no-fault reference runs per mode:
+\textbf{all 80 runs pass C1--C9}, so no update was counted twice or in the wrong round, and no
+unmasking preceded its survivor commit.
+
+A new leader is elected in 1.1--1.7\,s (median per point), and the next round commits 1.7--6.2\,s
+after the crash (Figure~\ref{fig:e5}): about 2\,s when the crash lands mid-round (collecting, after
+the deadline, unmasking, after aggregating), and about 6\,s when it lands between rounds and the new
+leader first waits for the clients to re-join. The failover time reflects the configured 1--2\,s
+election timeout (a Python coordinator can stall), not a limit of Raft.
+
+In 30 of 30 plain and 30 of 40 SecAgg fault runs, the final model is \textbf{bit-identical to the
+no-fault run with the same seed}: the new leader resumes the round from the log and recomputes the
+same aggregate (C3), and plain mode never loses a round. The 10 exceptions are SecAgg kills during
+\code{after\_open} and \code{keys}: key material exchanged with the dead leader cannot be trusted, so
+the round aborts and reopens (by design; re-keying on takeover was not built). That is safe, but it
+shifts the round ids, which seed the training randomness.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{e5_failover.png}
+\caption{E5: time from the leader's death to the election of a new leader (red, median) and to the
+next committed round (boxes, 5 trials), per failpoint, in plain (left) and SecAgg (right)
+mode.}\label{fig:e5}
+\end{figure}
+
+\subsubsection{Raft torture simulator}\label{sec:eval-raft}
+On the merged code, \textbf{10,000 seeds with 3 replicas and 2,000 with 5 replicas all pass} every
+safety check of Section~\ref{sec:impl-sim} (\code{python -m dfl.exp RAFT}, 18 November). Five
+planted bugs are each caught within a few hundred seeds: voting twice in a term, voting for a
+candidate with a stale log, committing an old-term entry by counting replicas (the Figure~8 bug), a
+follower committing past the entries it verified, and truncating a log on every AppendEntries.
+
+\subsubsection{Chaos scenarios and the 200-round integration run}\label{sec:eval-integration}
+
+The four chaos scenarios of \code{python -m dfl.exp E5 --variant chaos} (leader kills, partitions,
+slow and lossy links, client crashes) pass every checker. The integration run puts everything
+together: CIFAR-10, 200 rounds, SecAgg+ on every round, 3 replicas, 2 blob nodes and clients on 5
+SLURM nodes, under a mixed scenario that repeats leader kills, partitions and client crashes over
+the whole run. It completes with \textbf{all checkers green}: 24 leader terms with one leader each
+(C1), 3,995 accepted updates each counted once (C2), all 200 committed aggregates recomputed bit for
+bit (C3), 43,862 SecAgg+ share reveals checked (C7) and 200 unmask requests checked (C9).
+
+\paragraph{Inside the integration run.} \code{analysis/systems.py} reads only the run's event, chaos
+and metrics logs and the replicas' Raft logs (Figure~\ref{fig:sys}, Table~\ref{tab:sys}). The 200
+rounds took 20 minutes, with 11 leader faults, 10 follower pauses, 27 client kills and four
+2-minute uplink squeezes.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{sys_integration.png}
+\caption{The 200-round integration run. Top: duration of every round over time, with every injected
+fault. Bottom left: median time per phase for clean rounds and for rounds hit by each fault type.
+Bottom right: for each leader fault, time to a new leader against time to the next committed
+round.}\label{fig:sys}
+\end{figure}
+
+\begin{table}[htbp]
+\centering\small
+\caption{The integration run from the systems side (\code{sys\_summary.csv},
+\code{sys\_faults.csv}).}\label{tab:sys}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+Quantity & Measured \\
+\midrule
+Raft log per replica & 627\,kB for 200 rounds, 3.1\,kB per round \\
+Tensor traffic through the blob store & 30\,MB per round \\
+Client--coordinator control traffic & 68\,kB per round (round events, SecAgg+ keys and shares, submissions), 0.23\% of the data \\
+Clean round & 2.9\,s median (p95 4.1\,s): key exchange 1.3\,s, training and upload 1.1\,s, survivor commit + unmasking + aggregation 0.47\,s, Raft commit of the result 0.05\,s \\
+Round under uplink squeeze (100\,Mbit/s, 40\,ms) & 3.8\,s \\
+Time to a new leader & 1.1--1.6\,s after a leader kill or partition (median 1.3\,s); one outlier of 7.4\,s \\
+Leader kill to next commit & 2.6--3\,s alone (3 of 6 kills); 8--22\,s when combined with a follower pause or partition \\
+Partitioned leader to next commit & 8--17\,s \\
+Leaders and terms & 24 leaders, 23 leader changes, term reached 56 \\
+Aborted rounds & 3 (leader changes during SecAgg+ key exchange) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\begin{itemize}
+  \item \textbf{The control plane stays small.} Keeping tensors out of the log keeps it at 3.1\,kB
+    per round, which is why every replica can keep its whole log without snapshots
+    (Section~\ref{sec:arch}).
+  \item \textbf{Where a round's time goes.} On this small model the privacy protocol's coordination,
+    not training, is the largest phase: SecAgg+ key exchange takes 1.3\,s of a 2.9\,s round.
+  \item \textbf{What a leader fault costs.} New leaders appear as the 1--2\,s election timeout
+    predicts. The 7.4\,s outlier is a leader killed while a follower was paused: no majority existed
+    until the pause ended, and Raft correctly waited. A leader kill on its own costs 2.6--3\,s to the
+    next commit, because its clients see the connection drop and re-join at once; the other 3 kills
+    coincided with a follower pause or a partition and cost 8--22\,s (one new leader was stepped down
+    again by CheckQuorum when it could not reach a majority). A partitioned leader costs 8--17\,s: its
+    clients notice only after two missed heartbeats (\code{leader\_misses}), and the new leader
+    waits up to 12\,s (twice the dead-client timeout) for the previous round's contributors before
+    it reopens. The 3 aborted rounds are the 3 leader changes that landed during SecAgg+ key
+    exchange (re-keying is not built, as in E5).
+  \item \textbf{The cost of no pre-vote, measured.} 7 of the 23 leader changes followed no leader
+    fault: in 7 of the 10 follower pauses, the frozen follower's election timer fired on resume, it
+    started an election with a higher term, and that term deposed a healthy leader. Each cost
+    1.1--1.8\,s without a leader and never safety. Pre-vote~\cite[\S9.6]{ongaro2014thesis} would have
+    removed all 7. The term reached 56 for 24 leaders because split votes after a fault take extra
+    terms.
+  \item \textbf{Client crashes are nearly free.} Of the 13 rounds that took longer than 8\,s, 5 had
+    a leader fault and 8 had a client die \emph{during} SecAgg+ key exchange or unmasking, where the
+    leader waits out a timeout for that client's message. A crash anywhere else adds 0.5\,s to the
+    median round.
+\end{itemize}
+
+\subsubsection{Cross-run reproducibility under chaos (C10) and the liveness gaps it found}\label{sec:eval-ws0}
+
+The WS0 gate runs 50 rounds under a mixed scenario (3 leader kills in different phases, a leader
+partition and heal, a $2\pm0.5$\,s client link, a 4\,Mbit/s client link, a permanent client crash),
+twice. On the earlier development branch, with its own fault proxy, every checker was green and two
+independent runs agreed on the final model hash (C10). \textbf{On the merged code with our chaos
+engine, C1--C9 are green in every run but C10 fails in all four pairs we ran}, each time for a
+different reason (Table~\ref{tab:ws0}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{The four WS0 pairs: where two runs of the same scenario diverge, and why.}\label{tab:ws0}
+\begin{tabularx}{\linewidth}{@{}c l l Y@{}}
+\toprule
+Pair & Scenario & Diverge at & Cause \\
+\midrule
+1 & \code{mixed} & round 14 (partition) & a real bug: clients kept streaming to the partitioned leader and never re-joined the new one (fixed: gap 4 below) \\
+2 & \code{mixed}, 20\,s deadline & round 4 & an update arrived just before the deadline in one run and just after it in the other \\
+3 & \code{mixed} & round 4 & the $2\pm0.5$\,s link put one client on the deadline boundary \\
+4 & \code{mixed\_failover} (no link faults, 60\,s deadline) & round 15 & after the heal, a client re-joined the new leader in time for round 15 in one run only \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Pairs 2--4 are not bugs. C10 compares two runs and holds only while both see the same membership in
+every round. A deadline or a re-join that lands on different sides of a round boundary changes who
+contributes, so the aggregates (and the training randomness after them) differ; each run on its own
+is correct. Making C10 hold under partitions would need a new leader to wait for every previous
+contributor to re-join before reopening, trading liveness for reproducibility. We kept the current
+behaviour and state the scope: \textbf{C10 holds for runs with identical round membership (E0, E5
+plain mode), not across runs with timing faults.}
+
+The chaos runs found four liveness gaps that unit tests had not, each fixed and kept as a
+regression scenario:
+\begin{enumerate}
+  \item \emph{Acknowledged but not committed.} A leader accepted updates and then lost leadership
+    before the accept entries committed; clients considered them acknowledged, so the next leader
+    resumed with none and aborted the round. Fix: clients keep and re-offer every submission of an
+    uncommitted round (the new leader answers \code{DUPLICATE} if it survived).
+  \item \emph{Empty cohorts after failover.} A new leader knows clients only once they re-join it.
+    Fix: a new leader waits (at most twice the dead-client timeout) for the previous round's
+    contributors.
+  \item \emph{Deposed but busy.} Raft stepped a leader down promptly, but its round driver noticed
+    only at its next proposal, 17\,s later, while still answering clients. Fix: the driver is
+    cancelled the moment Raft steps down, and Raft gained CheckQuorum and the Section~6 vote rule.
+  \item \emph{Streaming to a partitioned leader.} A client's update stream to a leader that had been
+    partitioned away stayed open: the old leader could no longer commit, and the client never looked
+    for the new one. Fix: the client's heartbeat doubles as a leader failure detector; after two
+    missed or rejected heartbeats (\code{leader\_misses}) it cancels the stream and re-joins the
+    current leader.
+\end{enumerate}
+On the earlier branch, before fixes 1--3, two runs of the mixed scenario diverged at round 20 (two
+aborted rounds); after them, zero aborted rounds and identical models. All four fixes are in the
+merged code.
+
+% ------------------------------------------------------------------------------------------------
+\subsection{The cost of secure aggregation (E7)}\label{sec:eval-e7}
+
+We compare classic SecAgg (complete graph), SecAgg+ ($k=2\lceil\log_2 n\rceil$ neighbours, threshold
+$t=\lceil k/2\rceil+1$) and an unmasked plain sum for a vector of $d=100{,}000$ values and $n=10$ to
+1000 clients (classic stops at $n=200$, where its server cost already reaches seconds), in one
+process without a network so that only the protocol is measured (Figure~\ref{fig:e7}). The log-log
+slopes against $n$ are the result:
+\begin{itemize}
+  \item \textbf{Per-client CPU:} classic slope 1.04 (5\,ms at $n=10$, 107\,ms at $n=200$); SecAgg+
+    slope 0.20 (4\,ms at $n=10$, 10\,ms at $n=1000$), i.e.\ logarithmic.
+  \item \textbf{Per-client protocol traffic} (keys and shares; the masked vector itself is the same
+    400\,kB for all three): classic slope 1.02 (4.6\,kB to 97\,kB at $n=200$); SecAgg+ slope 0.19
+    (4.1\,kB to 9.9\,kB at $n=1000$), about 2.5\% on top of the masked vector at $n=1000$.
+  \item \textbf{Server} (sum and unmask, no dropouts): classic 3.2\,s at $n=200$; SecAgg+ 0.055\,s at
+    $n=200$ and 0.30\,s at $n=1000$; plain 0.03\,s at $n=1000$. Dropouts cost the server most, because
+    each dropped client's masks must be regenerated from its reconstructed key: at $n=200$ and 20\%
+    dropout, classic takes 4.9\,s and SecAgg+ 0.18\,s.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.62\linewidth]{e7_secagg_cost.png}
+\caption{E7: per-client and server cost of classic SecAgg, SecAgg+ and a plain sum against the
+number of clients $n$.}\label{fig:e7}
+\end{figure}
+
+SecAgg+ buys this by tolerating fewer dropouts: a dropped client's masks can be removed only if at
+least $t$ of its $k$ neighbours survive, and every neighbourhood must pass. Table~\ref{tab:e7abort}
+gives the abort rate per round (50 rounds of random dropouts per cell, $d=10{,}000$). With 30\%
+dropout the \emph{average} neighbourhood keeps $0.7k>t$ survivors, but with $n$ neighbourhoods per
+round the worst one falls below $t$ almost surely as $n$ grows. Classic SecAgg (one threshold over
+the whole group) did not abort in any of our runs ($n\le200$ at up to 20\% dropout, $n\le40$ at
+30\%). SecAgg+ is therefore the right choice up to about 10\% dropout; beyond that, $k$ or $t$ must
+change, which trades cost or security for liveness. Groups of $g$ (rather than one group of the
+whole cohort) bound classic SecAgg's cost the same way, at a robustness price
+(Section~\ref{sec:eval-e6}).
+
+\begin{table}[htbp]
+\centering\small
+\caption{E7: SecAgg+ abort rate per round against dropout rate and group size $n$ (degree $k$ in
+parentheses).}\label{tab:e7abort}
+\begin{tabular}{@{}lccccc@{}}
+\toprule
+dropout & $n=50$ ($k=12$) & 100 (14) & 200 (16) & 500 (18) & 1000 (20) \\
+\midrule
+10\% & 0\% & 0\% & 0\% & 0\% & 0\% \\
+20\% & 0\% & 8\% & 10\% & 20\% & 20\% \\
+30\% & 50\% & 64\% & 82\% & 98\% & 100\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% ------------------------------------------------------------------------------------------------
+\subsection{Privacy (E9)}\label{sec:eval-e9}
+
+\paragraph{What an honest-but-curious server sees.} We run the Inverting Gradients
+attack~\cite{geiping2020} (cosine loss with a total-variation prior; cf.~\cite{zhu2019dlg}) on one
+FedSGD update of the McMahan CNN (Table~\ref{tab:inversion}, Figure~\ref{fig:inversion}). Plain
+updates give the digit back almost exactly, and a client's distributed-DP noise share destroys the
+reconstruction. The SecAgg row is a caveat worth stating plainly: at one SGD step from
+initialization, with all labels known, the \emph{sum} of 20 single-image updates still inverts to
+recognizable digits. SecAgg hides who contributed what, not what the batch contained. Real FedAvg
+rounds (many local steps on many images) are far harder to invert, but the protection that holds in
+the worst case is DP.
+
+\begin{table}[htbp]
+\centering\small
+\caption{E9: gradient inversion quality by what the server sees (noise:
+$\mathcal{N}(0,(mC)^2)$ per coordinate on an update clipped to norm $C$).}\label{tab:inversion}
+\begin{tabular}{@{}lcc@{}}
+\toprule
+What the server sees & PSNR & SSIM \\
+\midrule
+one client's update, 1 image & 32.8\,dB & 0.94 \\
+one client's update, batch of 4 & 31.0\,dB & 0.92 \\
+clipped + noise, $m=10^{-3}$ & 28.9\,dB & 0.90 \\
+clipped + noise, $m=10^{-2}$ & 17.2\,dB & 0.62 \\
+one client's distributed-DP share ($\sigma=1$, $K=14$) & 10.3\,dB & 0.01 \\
+SecAgg sum of 20 single-image updates & 25.6\,dB & 0.84 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.55\linewidth]{e9_inversion.png}
+\caption{E9: reconstructions from a single update, from noised updates, from a distributed-DP share
+and from a SecAgg sum.}\label{fig:inversion}
+\end{figure}
+
+\paragraph{What privacy costs in accuracy} (Figure~\ref{fig:e9}). Client-level DP-FedAvg with
+central and distributed noise, 20, 100 or 500 clients per round out of 1000, $\sigma$ from 0.3 to
+2.0, $\varepsilon$ at $\delta=10^{-5}$ from the Opacus RDP accountant, 3 seeds per point, on MNIST
+and CIFAR-10. Recall from Section~\ref{sec:dp} that distributed noise is sized for $K=0.7\times$
+cohort survivors, so with no dropouts it is $1.2\times$ the central noise for the same $\varepsilon$;
+that is the price of tolerating dropouts without weakening $\varepsilon$.
+\begin{itemize}
+  \item \textbf{Cohort size decides what DP costs.} Noise is added once per round to a sum over the
+    cohort, so a larger cohort dilutes it. With 100 clients per round, MNIST keeps 96.7\% at
+    $\varepsilon=5.7$ ($\sigma=1.2$) and 95.7\% at $\varepsilon=2.6$ (no DP: 97.7\%); with 20 per
+    round the same $\sigma$ drops it to 53\% ($\varepsilon=1.2$), and $\sigma=2$ ($\varepsilon=0.46$)
+    does not train at all. With 500 per round accuracy is unaffected (97.2\% at $\sigma=2$), but
+    sampling half the population each round makes $\varepsilon$ large (15 at $\sigma=2$).
+  \item \textbf{CIFAR-10 pays more.} With 100 per round: 56.7\% without DP, 47.6\% at
+    $\varepsilon=6.9$, 42.3\% at $\varepsilon=3.2$; with 20 per round, 30\% at $\varepsilon=3.6$.
+  \item \textbf{Distributed noise costs a little more than central}, as the $1.2\times$ noise
+    predicts: at 100 per round and $\sigma=2$, 94.9 versus 95.7\% (MNIST) and 39.1 versus 42.3\%
+    (CIFAR-10).
+  \item \textbf{Membership inference finds nothing to measure, even without DP.} The loss-threshold
+    attack~\cite{yeom2018} gives AUC 0.44--0.49 on MNIST and 0.47--0.52 on CIFAR-10 (per sample and
+    per client); a shadow-model attack~\cite{shokri2017} (4 shadow models per dataset) gives
+    0.47--0.48 and 0.49--0.51, for every cohort, mode and $\sigma$, with and without DP. Each sample
+    is a tiny fraction of an aggregate over many clients and the models are not overfit, so
+    sample-level membership leaks at chance level and DP's protection cannot be shown this way here.
+    (MNIST sits slightly below 0.5 because the non-members come from the test set, which is slightly
+    easier than the training set.) The measurable protection is against gradient inversion (above)
+    and against a client's canaries (E12, MIA AUC 0.79 before unlearning).
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.78\linewidth]{e9_accuracy_vs_epsilon.png}\\[4pt]
+\includegraphics[width=0.78\linewidth]{cifar_e9_accuracy_vs_epsilon.png}
+\caption{E9: final accuracy against $\varepsilon$ ($\delta=10^{-5}$) for central and distributed
+noise and three cohort sizes, MNIST (top) and CIFAR-10 (bottom).}\label{fig:e9}
+\end{figure}
+
+% ------------------------------------------------------------------------------------------------
+\subsection{Robustness: defenses against attacks (E8)}\label{sec:eval-e8}
+
+Setup: 20 clients, Dirichlet(0.5), 20 rounds. Attacks: label flip, sign flip ($\times4$), backdoor
+(pixel trigger, boosted $\times3$~\cite{bagdasaryan2020}), ALIE~\cite{baruch2019alie}, and an adaptive
+backdoor scaled to the benign median norm. Defenses: coordinate median and trimmed
+mean~\cite{yin2018}, Krum and Multi-Krum~\cite{blanchard2017}, norm clipping, and
+FLTrust~\cite{cao2021fltrust}. 3 seeds, 10/20/30\% attackers, plus ALIE with $z=1$ and $z=2$ at
+20\%: 378 runs per dataset. FLTrust's 100-sample root set is carved out of the held-out test data
+(and removed from evaluation), so it cannot overlap client shards. Table~\ref{tab:e8} gives the
+backdoor attack success rate (ASR); Figures~\ref{fig:e8asr} and~\ref{fig:e8acc} show all attacks.
+
+\begin{table}[htbp]
+\centering\small
+\caption{E8: backdoor attack success rate, MNIST / CIFAR-10 (\%).}\label{tab:e8}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+attackers & FedAvg & median & trimmed & Krum & Multi-Krum & norm clip & FLTrust \\
+\midrule
+backdoor 10\% & 99 / 95 & 0.4 / 70 & 0.4 / 75 & 1.1 / 0.5 & 0.3 / 3 & 42 / 89 & 1.3 / 87 \\
+backdoor 20\% & 100 / 98 & 1.4 / 94 & 2.0 / 95 & 0.9 / 6 & 0.3 / 4 & 99 / 96 & 36 / 95 \\
+backdoor 30\% & 100 / 98 & 16 / 97 & 43 / 97 & 1.3 / 6 & 0.3 / 3 & 100 / 98 & 83 / 97 \\
+adaptive 10\% & 37 / 88 & 0.4 / 68 & 0.4 / 72 & 0.9 / 3 & 43 / 73 & 40 / 89 & 1.4 / 86 \\
+adaptive 20\% & 98 / 95 & 1.5 / 93 & 1.7 / 94 & 1.1 / 18 & 100 / 93 & 99 / 96 & 36 / 95 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+  \item Undefended FedAvg collapses under sign flip (MNIST 64.5\% at 10\% attackers, chance level from
+    20\%; CIFAR-10 53\% / 17\% / 10\%), and a backdoor reaches \textbf{99--100\% attack success while
+    clean accuracy stays at 98.7\%}, which is why backdoors are dangerous.
+  \item Label flipping is the weakest attack. On MNIST it hurts undefended FedAvg only at 30\%
+    attackers (67.7\%, one seed 24.7\%), and every robust rule keeps 98\%. On CIFAR-10 it costs FedAvg
+    1--7 points (63.5 / 62.1 / 57.4\% at 10 / 20 / 30\%), and no robust rule does better, because each
+    starts lower on this non-IID data (with no attacker: median 61.2\%, Multi-Krum 56.8\%, FLTrust
+    59.2\%).
+  \item \textbf{On MNIST}, coordinate median and trimmed mean stop the backdoor at 10--20\% attackers
+    and leak at 30\% (16\% and 43\% ASR). Multi-Krum stops the plain backdoor, but the adaptive
+    attacker breaks it. Norm clipping does not stop the backdoor (a backdoor does not need a large
+    update), and FLTrust leaks from 20\% (36\%, 83\% at 30\%).
+  \item \textbf{On CIFAR-10 only Krum and Multi-Krum stop the backdoor}; median, trimmed mean, norm
+    clipping and FLTrust all let it through (68--98\%). With a harder task and Dirichlet(0.5) data,
+    benign updates disagree so much that the poisoned coordinates sit inside the benign spread.
+  \item Krum's protection is paid in clean accuracy, because it keeps one client's update and that
+    client's data is skewed: 91.0 versus 98.7\% on MNIST and 32.8 versus 64.7\% on CIFAR-10 with no
+    attacker (Multi-Krum: 97.8\% and 56.8\%). Krum's guarantee needs $n>2f+2$ inputs; each round logs
+    \code{krum\_guarantee}.
+  \item ALIE with the paper's $z$ ($\approx0.13$ here) does nothing on MNIST, and neither do $z=1$ or
+    2. On CIFAR-10 it bites, and it hurts the robust rules more than FedAvg: at 30\% attackers FedAvg
+    keeps 59.2\% but median 41.9\%, trimmed mean 45.4\%, Krum and Multi-Krum 32\%; at 20\% with $z=1$,
+    Multi-Krum falls to 38.8\%. ALIE is built to sit where robust rules look for the benign centre.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\begin{minipage}{0.33\linewidth}\includegraphics[width=\linewidth]{e8_asr.png}\end{minipage}\hspace{0.05\linewidth}
+\begin{minipage}{0.33\linewidth}\includegraphics[width=\linewidth]{cifar_e8_asr.png}\end{minipage}
+\caption{E8: backdoor attack success rate per defense, MNIST (left) and CIFAR-10
+(right).}\label{fig:e8asr}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{cifar_e8_accuracy.png}
+\caption{E8 on CIFAR-10: clean accuracy per defense and attack (the MNIST version is
+\code{e8\_accuracy.png}).}\label{fig:e8acc}
+\end{figure}
+
+% ------------------------------------------------------------------------------------------------
+\subsection{Privacy against robustness: the group size (E6)}\label{sec:eval-e6}
+
+Under SecAgg, robust aggregation cannot see individual updates; it runs across group sums of size
+$g$ (Section~\ref{sec:groups}).
+
+\paragraph{MNIST} (Figure~\ref{fig:e6}, top). With 20\% backdoor attackers, median aggregation keeps
+the attack success at 1.5\% at $g=1$ (no privacy), 28\% at $g=2$, and about 100\% from $g=5$: once
+most groups contain an attacker, every group mean is poisoned and there is nothing left for the
+median to reject. Trimmed mean already fails at $g=2$. This outcome is predicted by
+Eq.~\eqref{eq:poison}: for $f=0.2$ the poisoned fraction is 36\% at $g=2$ and 67\% at $g=5$ (72\%
+exactly for 4 attackers among 20 clients). On top of that, the MNIST design is degenerate: with 20
+clients, $g=5$ leaves \textbf{4 group means and $g=10$ only 2}. The median of 4 values is the mean of
+the middle two, trimmed mean with $\beta=0.25$ drops one value at each end and returns the same
+thing, and with 2 values both are the plain mean; median and trimmed mean therefore coincide at
+$g\ge5$ (identical rows in \code{e6\_summary.csv}) and collapse to (near) the mean by construction.
+Krum would need $n_{\mathrm{groups}}>2f'+2$: with 4 groups not even one poisoned group is tolerated.
+
+\paragraph{CIFAR-10} (Figure~\ref{fig:e6}, bottom): a non-degenerate design with $N=100$, cohort 50
+(so 10 groups even at $g=5$), $g\in\{1,2,5,10,25\}$, $f\in\{0.1,0.2\}$, 3 seeds. The measured
+poisoned-group fraction matches $1-(1-f)^g$ to within 2 points everywhere (e.g.\ 0.68 versus 0.67 at
+$f=0.2$, $g=5$). As in E8 on CIFAR-10, median and trimmed mean do not stop this backdoor even without
+grouping (ASR 72\% and 87\% at $g=1$, $f=0.1$), so grouping can only make them worse (94\% and 96\%
+at $g=5$). Krum is the one rule that resists at $g=1$--2 (ASR 3--10\%), and it loses exactly as
+predicted once most groups are poisoned: at $f=0.2$, ASR 8\% at $g=2$ (36\% of groups poisoned),
+84\% at $g=5$ (67\%), 96\% at $g=10$. Its clean-accuracy cost shrinks with $g$ (31--34\% at $g=1$,
+58--59\% at $g=5$, against 66\% for FedAvg), because it then picks a group mean rather than one
+skewed client.
+
+\textbf{The group size is a privacy dial that is also a robustness dial, and they turn in opposite
+directions}: every step of privacy (larger $g$) is paid in robustness.
+
+\begin{figure}[htbp]
+\centering
+\begin{minipage}{0.6\linewidth}\includegraphics[width=\linewidth]{e6_group_size.png}\end{minipage}\hfill
+\begin{minipage}{0.38\linewidth}\includegraphics[width=\linewidth]{cifar_e6_group_size.png}\end{minipage}
+\caption{E6: backdoor success and clean accuracy against the SecAgg group size $g$, with the
+measured poisoned-group fraction, MNIST (left) and CIFAR-10 (right).}\label{fig:e6}
+\end{figure}
+
+% ------------------------------------------------------------------------------------------------
+\subsection{Federated LoRA on a language model (E10)}\label{sec:eval-e10}
+
+LoRA adapters on Qwen2.5 are compared under the four aggregation rules of
+Section~\ref{sec:design-ext}: naive, FFA-LoRA, FLoRA and full fine-tuning (the byte reference: 2\,GB
+per client per direction per round on 0.5B, against 1.6\,MB for an FFA-LoRA adapter at rank 8). E10
+has two setups that share these rules but not their code path.
+
+\subsubsection{(a) Dolly-15k: emulation sweep and 1.5B headline}\label{sec:eval-e10a}
+
+The emulated path (\code{dfl.fedlora.run}, PEFT) uses the 8 Dolly-15k instruction categories as
+domains. A scouting sweep on Qwen2.5-0.5B used 24 clients, cohort 8, $K=6$, 30 rounds, rank 16, a
+Dirichlet(0.5) or one-category-per-client split, the four rules, FLoRA with mixed client ranks
+4 / 8 / 16, and a centralized LoRA reference; then a 1.5B headline (one category per client,
+3 seeds). Metrics are perplexity (mean and worst category), ROUGE-L and bytes per round.
+
+\paragraph{The 1.5B headline, with early stopping} (\code{python -m dfl.exp E10 --variant
+headline\_es}, run prefix \code{e10hv}). Our first headline ran 50 rounds and over-trained (see
+below), so we reran it on 20 rounds with model selection done properly:
+\begin{itemize}
+  \item a \textbf{validation split of 100 examples per category}, carved out of the training data;
+  \item \textbf{evaluation every round};
+  \item the reported number is the \textbf{test perplexity at the round with the best validation
+    perplexity}.
+\end{itemize}
+Table~\ref{tab:e10es} gives the means over 3 seeds; the base model scores 5.82 (worst category
+11.0). The centralized LoRA reference runs on an IID split and is selected the same way.
+
+\begin{table}[htbp]
+\centering\small
+\caption{E10 (a), Qwen2.5-1.5B, one Dolly category per client, 20 rounds with early stopping, mean
+over 3 seeds. Perplexity is test perplexity at the best-validation round; GB total is the traffic of
+the whole run.}\label{tab:e10es}
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lccccccc@{}}
+\toprule
+method & base ppl & \shortstack{ppl at\\best-val round} & \shortstack{worst-\\category ppl} & \shortstack{best round\\(mean)} & \shortstack{MB up\\/round} & \shortstack{MB down\\/round} & \shortstack{GB\\total} \\
+\midrule
+full fine-tuning & 5.82 & 5.54 & 10.73 & 6.7 & 24,699 & 24,699 & 988 \\
+naive LoRA & 5.82 & 5.56 & 10.78 & 7.7 & 295 & 295 & 11.8 \\
+FLoRA & 5.82 & 5.58 & 10.83 & 6.7 & 295 & 2,363 & 53.2 \\
+FFA-LoRA & 5.82 & 5.59 & 10.85 & 7.0 & 165 & 165 & 6.6 \\
+centralized LoRA (IID) & 5.82 & 5.76 & 11.17 & 1.0 & --- & --- & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{itemize}
+  \item \textbf{Every federated rule helps, and they end within 0.05 of each other.} All four beat
+    the base model by 4--5\% on the mean and on the worst category. Naive LoRA comes within 0.02 of
+    full fine-tuning while uploading 1/84 of the bytes; its aggregation error is small
+    ($\lVert\sum wBA-(\sum wB)(\sum wA)\rVert/\lVert\sum wBA\rVert\approx0.6\%$), which is why the
+    inexact rule loses little.
+  \item \textbf{Bytes decide} (Figure~\ref{fig:e10ppl}, right). FFA-LoRA sends 56\% of naive LoRA's
+    upload for $+0.03$ perplexity. FLoRA is exact, but its download is $8\times$ its upload, because
+    the stacked adapter grows with the cohort, and it buys nothing here. Full fine-tuning moves
+    24.7\,GB per client per direction per round: $84\times$ naive LoRA and $150\times$ FFA. On 0.5B the
+    ratios are the same (78\,MB, 141\,MB, 7.9\,GB).
+  \item \textbf{The centralized reference is not an upper bound.} It runs
+    $\text{local\_steps}\times\text{cohort}$ steps per round with a persistent optimizer, so its best
+    validation round is round 1 and it over-trains from there (8.0 at round 20). The federated rules
+    flatten out around round 7 and drift up only slowly (5.68--5.72 at round 20, still below the
+    base).
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\begin{minipage}{0.38\linewidth}\includegraphics[width=\linewidth]{e10hv_ppl.png}\end{minipage}\hfill
+\begin{minipage}{0.6\linewidth}\includegraphics[width=\linewidth]{e10hv_comm.png}\end{minipage}
+\caption{E10 (a), Qwen2.5-1.5B with early stopping. Left: held-out perplexity (mean and worst Dolly
+category) against round; the federated rules stay below the base model, while the centralized
+reference over-trains after round 1. Right: bytes per client per round, upload and download, for
+each rule.}\label{fig:e10ppl}
+\end{figure}
+
+\paragraph{The first headline, for the record.} With 50 rounds (\code{e10h\_*}), held-out
+perplexity fell for every federated rule until the first evaluation (round 9: about $-4.5\%$) and
+then rose: by round 49 all rules were 10--18\% \emph{above} the base model, as the small
+per-category Dolly shards were memorized at 20 local steps per round. Its round-49 order (FLoRA
+6.37, FFA 6.40, naive 6.56, full 6.77) was the order in which the rules over-train, not a quality
+ranking, which is why we reran with a validation split. The 0.5B sweep (\code{e10s\_*}, 30 rounds,
+one seed) put all four rules at 7.29--7.39 and FLoRA with mixed client ranks at 7.53, with
+Dirichlet(0.5) and one-category splits in the same order.
+
+\subsubsection{(b) Deployable flat adapters on six text domains}\label{sec:eval-e10b}
+
+The second path (\code{dfl.workloads}, \code{dfl.fedlora.lora}, \code{dfl.fedlora.textdomains})
+trains Qwen2.5-0.5B-Instruct with LoRA on the attention projections, with 6 clients each holding one
+text domain (math word problems, Python code, PubMed abstracts, Wikipedia, chat dialogue, news), so
+the data is strongly non-IID. The grid (naive, FFA, FLoRA, full and local-only at rank 8; naive and
+FFA also at ranks 4 and 16; 2 seeds, 18 runs) runs in one process (Table~\ref{tab:e10flat},
+Figure~\ref{fig:e10flat}). Mean held-out perplexity over the 6 domains starts at 11.08 before
+training.
+
+\begin{table}[htbp]
+\centering\small
+\caption{E10 (b): mean held-out perplexity over six domains (11.08 before training), bytes and time
+per round.}\label{tab:e10flat}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+rule (rank) & perplexity & MB per round & s per round \\
+\midrule
+naive (4 / 8 / 16) & 8.82 / 8.71 / 8.67 & 26 / 52 / 104 & 5--7 \\
+FFA (4 / 8 / 16) & 9.49 / 9.14 / 8.86 & 9 / 19 / 38 & 5--6 \\
+FLoRA (8) & 8.85 & 182 & 5.3 \\
+full fine-tuning & 8.89 & 23,714 & 58 \\
+local only (8) & 8.84 own domain, 12.62 others & 0 & 5.8 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Here the federated adapters do help: every rule beats the base model by 20--22\% (FFA at rank 4:
+14\%), and federation is what makes a client's model work on the \emph{other} five domains: local-only
+training is as good on its own domain but 14\% worse than the base on the rest. FFA needs a higher
+rank for the same perplexity, since it trains only $B$, but even at rank 16 it sends a third of naive
+LoRA's bytes at rank 8. Full fine-tuning is no better and costs $450\times$ the bytes of naive LoRA at
+rank 8 and $10\times$ the time per round.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.95\linewidth]{e10flat_fedlora.png}
+\caption{E10 (b): perplexity per domain and bytes per round for the flat-adapter
+grid.}\label{fig:e10flat}
+\end{figure}
+
+\paragraph{The deployed gate.} \code{python -m dfl.exp E10 --variant deploy} runs 20 FFA-LoRA rounds
+through the 3-replica Raft control plane and the blob store, with 4 client processes sharing one
+8\,GB GPU, and then its emulated twin. Mean held-out perplexity over the 4 domains falls from 9.87 to
+7.95, every checker passes (C1--C6, C10: one term, 80 accepted updates, 20 rounds recomputed bit for
+bit, 3 replicas agreeing on all 20 model hashes), and \textbf{the deployed adapter is bit-identical
+to the emulated one} (same SHA-256): E0's guarantee holds for LLM fine-tuning too.
+
+% ------------------------------------------------------------------------------------------------
+\subsection{Asynchronous FedBuff against synchronous FedAvg (E11)}\label{sec:eval-e11}
+
+\paragraph{Emulation.} 20 clients, 8 of them 2--5$\times$ slower, the same budget of about 600
+client updates, 3 seeds (Table~\ref{tab:e11}, Figure~\ref{fig:e11}). Final accuracy is the same
+everywhere (99.0--99.2\%). With crashes and slow links (``faulty''), synchronous FedAvg spends rounds
+waiting for deadlines and aborts some, over-selection pays with many aborted rounds, and FedBuff does
+not notice: \textbf{$10\times$ faster than sync to the same accuracy}. Updates arrive with staleness
+mostly 0--2 and are scaled by $1/\sqrt{1+\tau}$. With central DP both lose points (sync 96.8\%,
+FedBuff 95.6\%); FedBuff likely loses more because it takes as many server steps with smaller
+buffers, so the same noise is added more often relative to the signal.
+
+\begin{table}[htbp]
+\centering\small
+\caption{E11 in emulation: simulated time to 98\% accuracy and aborted rounds.}\label{tab:e11}
+\begin{tabularx}{\linewidth}{@{}l YYYY@{}}
+\toprule
+& sync & sync, over-selection (13 picked, 10 kept) & FedBuff, buffer 10 & FedBuff, buffer 5 \\
+\midrule
+clean: time to 98\% & 33\,s & 26\,s & 17\,s & 11\,s \\
+faulty: time to 98\% & 177\,s & 56\,s & 17\,s & 13\,s \\
+faulty: rounds aborted & 5.7 & 77 & 0 & 0 \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Deployment.} With 10 client processes on the SLURM cluster, 4 of them 2--5$\times$ slower,
+and the same 150 client updates, \textbf{async reaches 97\% in 14\,s against 36\,s for sync and 98\%
+in 23\,s against 63\,s} (final 98.5 versus 98.2\%, whole run 36\,s versus 76\,s), with every checker
+green, including the C3 recompute of the discounted aggregates. One design detail mattered: the
+staleness discount must scale the \emph{update}, not its aggregation weight. Our first version put it
+in the weight, and the weighted average divided it back out whenever the whole buffer was stale,
+which made accuracy oscillate by $\pm3\%$.
+
+\begin{figure}[htbp]
+\centering
+\begin{minipage}{0.54\linewidth}\includegraphics[width=\linewidth]{e11_async_vs_sync.png}\end{minipage}\hfill
+\begin{minipage}{0.44\linewidth}\includegraphics[width=\linewidth]{e11_deploy.png}\end{minipage}
+\caption{E11: FedBuff against synchronous FedAvg in emulation (left, simulated time) and in
+deployment on the SLURM cluster (right, wall-clock time).}\label{fig:e11}
+\end{figure}
+
+% ------------------------------------------------------------------------------------------------
+\subsection{Unlearning a client (E12)}\label{sec:eval-e12}
+
+The client to forget holds canaries (noise images with random labels) and joins at round 10 of 30.
+Membership inference on its canaries gives AUC \textbf{0.79} before unlearning (3 seeds).
+Table~\ref{tab:e12} and Figure~\ref{fig:e12} show the state afterwards. Exact rollback \textbf{reproduces full retraining
+bit for bit in 3 of 3 seeds}, at two thirds of the cost, because all randomness is keyed by (seed,
+client, round). FedEraser forgets just as well here at a sixth of the cost and a 0.09-point accuracy
+cost.
+
+\begin{table}[htbp]
+\centering\small
+\caption{E12: after unlearning the canary client.}\label{tab:e12}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+& MIA AUC & test accuracy & client compute vs.\ retrain \\
+\midrule
+full retrain & 0.52 & 99.25\% & 1.00 \\
+exact rollback & 0.52 & 99.25\% & 0.67 \\
+FedEraser & 0.52 & 99.16\% & 0.17 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A sweep (one axis at a time around join round 10, $E=2$, $\Delta t=2$; 3 seeds each;
+\code{e12\_variants.csv}) shows what sets each cost. \textbf{Exact rollback equals full retraining bit
+for bit in every one of the 21 runs.}
+\begin{itemize}
+  \item \emph{Join round:} exact rollback re-executes only the rounds after the join, so its cost
+    falls from 0.83 of a retrain (join 5) to 0.33 (join 20). Canaries seen for fewer rounds are
+    memorized less (MIA AUC 0.80 at join 5, 0.67 at join 20).
+  \item \emph{Local epochs:} memorization grows with local work (MIA AUC 0.69 at $E=1$, 0.89 at
+    $E=4$), and every method still forgets down to 0.51--0.53.
+  \item \emph{FedEraser's interval $\Delta t$:} storing every round ($\Delta t=1$) costs 0.33 of a
+    retrain and 91\,MB of stored updates; every 4th round costs 0.08 and 23\,MB, with the same MIA AUC
+    (0.52) and at most 0.1 points of accuracy.
+\end{itemize}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{e12_unlearning.png}
+\caption{E12: forgetting the canary client with full retraining, exact rollback and FedEraser (the
+sweep is in \code{e12\_variants.png}).}\label{fig:e12}
+\end{figure}
+
+% ------------------------------------------------------------------------------------------------
+\subsection{Update compression (E13)}\label{sec:eval-e13}
+
+Three settings, 3 seeds each, with the compressors of Section~\ref{sec:design-ext}.
+
+\paragraph{MNIST uplink} (McMahan CNN, 10 clients, 5 per round, Dirichlet(0.5), 30 rounds;
+Table~\ref{tab:e13}). Everything works: top-10\% loses nothing at $7.6\times$, and top-1\% gives up
+0.1 points for $50\times$.
+
+\begin{table}[htbp]
+\centering\small
+\caption{E13 on MNIST: uplink bytes and final accuracy.}\label{tab:e13}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+uplink & MB per round & compression & final accuracy \\
+\midrule
+float32 & 33.3 & $1\times$ & 99.17\% \\
+8-bit & 8.3 & $4\times$ & 99.16\% \\
+QSGD, 4 bits & 5.3 & $6.3\times$ & 99.16\% \\
+QSGD, 2 bits & 3.2 & $10.4\times$ & 99.12\% \\
+top-10\% + error feedback & 4.4 & $7.6\times$ & 99.17\% \\
+top-1\% + error feedback & 0.67 & $50\times$ & 99.04\% \\
+top-1\%, no error feedback & 0.67 & $50\times$ & 99.00\% \\
+top-0.1\% + error feedback & 0.067 & $500\times$ & 98.67\% \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{CIFAR-10 uplink} ($N=100$, cohort 20; float32 73.9\%; Figure~\ref{fig:e13}), where the
+task is hard enough to separate the compressors:
+\begin{itemize}
+  \item 8-bit QSGD ($3.5\times$) and 4-bit QSGD ($6.3\times$) lose nothing; top-10\% with error
+    feedback loses 0.5 points at $7.6\times$; scaled sign with error feedback loses 0.5 points at
+    $32\times$ and reaches the target accuracy with the fewest bytes of all (65\,MB against 1.45\,GB
+    uncompressed, $22\times$ less).
+  \item Top-1\% with error feedback costs 4.8 points at $50\times$ (69.2\%), top-0.1\% 15 points at
+    $500\times$.
+  \item \textbf{Error feedback helps biased compressors and hurts unbiased ones.} It is essential for
+    top-$k$ (top-1\%: 69.2\% with, 61.9\% without; top-0.1\%: 59.0 versus 44.6\%) and helps sign (73.4
+    versus 72.2\%), but it hurts the unbiased ones: rand-1\% drops from 64.0 to 47.7\% with it, and
+    2-bit QSGD from 73.6 to 69.4\%. An unbiased compressor's error is zero-mean noise; feeding it back
+    adds variance instead of removing bias.
+\end{itemize}
+
+\paragraph{CHOCO-gossip} (16 nodes on a torus, 300 steps; float32 64.9\%): 8-bit QSGD is free
+(64.8\% at $3.5\times$), top-10\% costs 1 point at $7.6\times$, sign 1.6 points at $32\times$, top-1\%
+2.6 points at $50\times$; rand-1\% (55.3\%) and top-0.1\% (53.2\%) fall off. The CHOCO step size
+$\gamma$ matters as much as the compressor: for top-1\%, $\gamma=0.05$ gives 62.2\%, $\gamma=0.02$
+59.4\%, $\gamma=0.1$ 61.4\% and $\gamma=0.2$ 56.3\%, with consensus distance 6 at the best $\gamma$
+against 166 at $\gamma=0.2$.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.85\linewidth]{e13_compression.png}\\[4pt]
+\begin{minipage}{0.4\linewidth}\includegraphics[width=\linewidth]{e13_ratio.png}\end{minipage}\hspace{0.04\linewidth}
+\begin{minipage}{0.4\linewidth}\includegraphics[width=\linewidth]{e13_cgossip_acc_vs_bytes.png}\end{minipage}
+\caption{E13: CIFAR-10 uplink compression (top), accuracy against compression ratio (bottom left),
+and CHOCO-gossip accuracy against bytes (bottom right).}\label{fig:e13}
+\end{figure}
+
+% ------------------------------------------------------------------------------------------------
+\subsection{Gossip learning with SWIM membership (E14)}\label{sec:eval-e14}
+
+With no coordinator at all, D-PSGD~\cite{lian2017dpsgd} and AD-PSGD~\cite{lian2018adpsgd} run over
+ring, torus, random-regular, exponential and complete topologies with Metropolis weights, and
+SWIM~\cite{das2002swim} handles membership and failure detection. CIFAR-10, Dirichlet(0.5), 300
+gossip steps of 5 local steps, 3 seeds (Figure~\ref{fig:e14}).
+\begin{itemize}
+  \item \textbf{The spectral gap predicts consensus, not much else.} Final consensus distance falls
+    with the gap of the mixing matrix ($n=64$: ring, gap 0.003, distance 6.1; torus 0.12, 0.11;
+    exponential 0.33, 0.018; complete 0). Accuracy of the mean model barely moves (64--66\% for every
+    topology up to $n=256$) until the gap is tiny: the ring falls to 63.5\% at $n=64$ and 56.9\% at
+    $n=256$, where it never reaches the target. The per-node models are where poor mixing shows (ring,
+    $n=256$: 49\%).
+  \item \textbf{The exponential graph is the sweet spot}: it matches the complete graph (66.2 versus
+    66.0\% at $n=256$) with $17\times$ fewer messages and bytes per node (4,500 versus 76,500 messages
+    over the run).
+  \item \textbf{Asynchronous gossip} (AD-PSGD, $n=64$) costs 1--3 points against synchronous (ring
+    62.4 versus 63.5\%, exponential 63.2 versus 65.9\%) for the same number of messages.
+  \item \textbf{Churn barely matters} with rewiring on ($n=64$): up to 5\% of the nodes leaving and
+    20\% re-joining per step changes accuracy by at most 0.5 points, with or without a 3-step detection
+    delay.
+  \item \textbf{Crashes} (3 of 16 nodes at step 15): every detection delay (0, 2, 4 steps, never) and
+    both policies (keep mixing the dead node's stale model, or drop it after a timeout) end at
+    98.5--98.8\% on MNIST; never detecting with stale mixing is the worst, by 0.35 points.
+\end{itemize}
+
+\paragraph{SWIM} in a discrete-event simulator (16 to 256 members, 1\,s protocol period, 5 seeds;
+Figure~\ref{fig:swim}): detection time is the suspicion timeout plus about 2\,s (4.5--5.3\,s with a
+3\,s timeout, 7.5--8.2\,s with 6\,s), \textbf{independent of group size}, and each member sends a
+constant 2 messages per second whatever $N$ is. Every crash under churn (2 and 10 crashes per minute)
+was detected. False deaths are zero up to 1\% message loss; at 5\% loss a 3\,s timeout gives 1--2
+false deaths per member-hour and a 6\,s timeout almost none; at 20\% loss and above SWIM breaks down
+(30--350 per member-hour), and the faster ``detection'' there is false suspicion.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.9\linewidth]{e14_acc_vs_msgs.png}\\[4pt]
+\includegraphics[width=0.62\linewidth]{e14_gap_vs_conv.png}
+\caption{E14: accuracy against messages per node for each topology (top) and spectral gap against
+consensus distance (bottom); churn and crashes are in \code{e14\_churn.png} and
+\code{e14\_crash.png}.}\label{fig:e14}
+\end{figure}
+
+\begin{figure}[htbp]
+\centering
+\begin{minipage}{0.49\linewidth}\includegraphics[width=\linewidth]{e14_swim_detect.png}\end{minipage}\hfill
+\begin{minipage}{0.49\linewidth}\includegraphics[width=\linewidth]{e14_swim_fp.png}\end{minipage}
+\caption{SWIM: detection time against group size (left) and false deaths against message loss
+(right).}\label{fig:swim}
+\end{figure}

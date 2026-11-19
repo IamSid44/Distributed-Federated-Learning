@@ -10,6 +10,7 @@ bit-identical to the no-fault run with the same seed.
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -29,16 +30,19 @@ def _events(d: Path) -> list[dict]:
     return [json.loads(x) for x in f.read_text().splitlines() if x.strip()] if f.exists() else []
 
 
+FAILPOINT_RUN = re.compile(r"e5_(plain|secagg)_(.+)_t(\d+)$")
+
+
 def main() -> None:
     rows = []
     for d in RUNS.glob("*_e5_*"):
         if not (d / "meta.json").exists():
             continue
         name = yaml.safe_load((d / "config.yaml").read_text())["name"].removesuffix("_deploy")
-        if not name.startswith("e5_"):  # e3 runs with E=5 match the glob too
+        m_name = FAILPOINT_RUN.match(name)  # e3 runs with E=5, the chaos and integration runs match the glob too
+        if not m_name:
             continue
-        _, mode, *phase, trial = name.split("_")
-        phase = "_".join(phase)
+        mode, phase, trial = m_name.group(1), m_name.group(2), m_name.group(3)
         meta = json.loads((d / "meta.json").read_text())
         ev = _events(d)
         fp = next((e for e in ev if e["event"] == "failpoint"), None)
@@ -50,7 +54,7 @@ def main() -> None:
             recovery = (min(com) - fp["t"]) if com else None
         m = pd.read_json(d / "metrics.jsonl", lines=True)
         checks = json.loads((d / "checks.json").read_text()) if (d / "checks.json").exists() else {}
-        rows.append({"mode": mode, "phase": phase, "trial": int(trial[1:]), "run_id": meta["run_id"],
+        rows.append({"mode": mode, "phase": phase, "trial": int(trial), "run_id": d.name,
                      "final_hash": meta.get("final_model_sha256"), "committed": meta.get("committed"),
                      "aborted": int((m["outcome"] == "abort").sum()), "failover_s": failover,
                      "recovery_s": recovery,

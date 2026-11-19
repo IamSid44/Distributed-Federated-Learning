@@ -3,7 +3,7 @@
 # epsilon at delta = 1e-5 from the Opacus RDP accountant; loss-threshold MIA on every final model.
 #   python -m dfl.grid experiments/e9/cifar_grid.yaml ; python analysis/e9.py --tag cifar
 #
-# Calibration: lr 0.1 and clip C = 1.0 are starting values, NOT yet tuned. Before the full grid run one
+# Calibration: C = 0.4 (was 1.0 untuned), set from experiments/pilot/cifar_dp_clip.yaml: one
 # pilot (cohort 100, dp.mode clip, 20 rounds, print update_norm_median) and set dp.clip to the median
 # update norm of the first rounds, as was done for MNIST (C = 0.4); then freeze it for all runs.
 # K = 0.7 x cohort: distributed noise is sized for K.
@@ -21,7 +21,7 @@ fixed:
   train.batch_size: 32
   train.lr: 0.1
   aggregation.weighting: uniform
-  dp.clip: 1.0
+  dp.clip: 0.4  # pilot (experiments/pilot/cifar_dp_clip.yaml, lr 0.1): median update norm 0.41
   dp.delta: 1.0e-5
   dp.mia: true
 axes:

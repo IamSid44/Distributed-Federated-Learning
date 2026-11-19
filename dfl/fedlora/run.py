@@ -67,6 +67,9 @@ FEDLORA_DEFAULTS: dict[str, Any] = {
     "grad_clip": 1.0,
     "gradient_checkpointing": None,  # None: on for full fine-tuning only
     "eval_every": 5,              # committed rounds between held-out evaluations (and the last round)
+    # "val_per_category": n > 0 carves a validation split out of the training data (not in the defaults,
+    # so older configs keep their hash); every evaluation then also scores it, and the run records the
+    # test perplexity at the round with the best validation perplexity (early stopping, meta best_*)
     "eval_batch_size": 8,
     "rouge_n": 50,                # greedy generations scored at the end (needs rouge_score); 0: off
     "rouge_max_new_tokens": 128,
@@ -125,6 +128,11 @@ class FedLoRA:
         mt = fl["max_train"]
         self.train_data, self.eval_data = holdout(data, int(fl["eval_per_category"]), self.seed,
                                                   None if mt is None else int(mt))
+        self.val_data = None
+        if int(fl.get("val_per_category") or 0) > 0:
+            self.train_data, self.val_data = holdout(self.train_data, int(fl["val_per_category"]), self.seed,
+                                                     key="fedlora_val")
+        self.best: dict[str, Any] | None = None  # the evaluation with the lowest validation perplexity
         n = int(cfg["clients"]["n"])
         self.split = make_client_split(cfg["split"], self.train_data.cat, n, self.seed)
         self.shards = [self.train_data.subset(ix) for ix in self.split.indices]
@@ -205,7 +213,7 @@ class FedLoRA:
         compute = int(self.fl["local_steps"]) * float(self.fl["step_time_s"]) * slow
         return compute + per_client_bytes / float(sim["bandwidth_Bps"]) + 2 * float(sim["latency_s"])
 
-    def evaluate(self) -> dict[str, float]:
+    def evaluate(self, data=None) -> dict[str, float]:
         if self.method != "full":
             rank = int(self.fl["rank"]) if self.method != "flora" else self.ranks[0]
             if self.method == "flora":  # merged base + a zero-B adapter = the base
@@ -213,8 +221,20 @@ class FedLoRA:
             else:
                 self.lora.set(rank, self.global_adapter)
             self.lora.activate(rank)
-        return evaluate(self.model, self.eval_data, self.pad_id, self.device, self.amp,
+        return evaluate(self.model, self.eval_data if data is None else data, self.pad_id, self.device, self.amp,
                         int(self.fl["eval_batch_size"]))
+
+    def evaluate_all(self) -> dict[str, float]:
+        """Test metrics, plus val_* metrics and the early-stopping record when a validation split exists."""
+        out = self.evaluate()
+        if self.val_data is not None:
+            val = self.evaluate(self.val_data)
+            out.update({f"val_{k}": v for k, v in val.items()})
+            if self.best is None or val["ppl_mean"] < self.best["val_ppl_mean"]:
+                self.best = {"round": self.committed, "val_ppl_mean": val["ppl_mean"],
+                             "ppl_mean": out["ppl_mean"], "ppl_worst": out["ppl_worst"],
+                             "eval": {k: v for k, v in out.items() if not k.startswith("val_")}}
+        return out
 
     # ------------------------------------------------------------------ one round
     def run_round(self) -> dict[str, Any]:
@@ -331,14 +351,14 @@ class FedLoRA:
     def _maybe_eval(self, row: dict[str, Any]) -> None:
         if self.committed % int(self.fl["eval_every"]) == 0 or self.committed == int(self.cfg["rounds"]):
             t = time.perf_counter()
-            row.update(self.evaluate())
+            row.update(self.evaluate_all())
             row["eval_s"] = time.perf_counter() - t
         if self.device.type == "cuda":
             row["peak_mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
 
     def run(self, log=None, max_attempts_factor: int = 4) -> None:
         init = {"round_id": -1, "outcome": "init", "committed_round": 0, "sim_clock_s": 0.0, "cum_bytes": 0.0}
-        init.update(self.evaluate())
+        init.update(self.evaluate_all())
         if log:
             log(init)
         target = int(self.cfg["rounds"])
@@ -362,6 +382,7 @@ class FedLoRA:
         m = self.split.manifest(self.train_data.cat, len(CATEGORIES))
         m["categories"] = CATEGORIES
         m["n_train"], m["n_eval"] = len(self.train_data), len(self.eval_data)
+        m["n_val"] = 0 if self.val_data is None else len(self.val_data)
         return m
 
 
@@ -403,6 +424,10 @@ def run_one(cfg: dict[str, Any], quiet: bool = False) -> str:
             extra["rouge_s"] = time.perf_counter() - t
     if fed.device.type == "cuda":
         extra["peak_mem_gb"] = torch.cuda.max_memory_allocated() / 2**30
+    if fed.best is not None:  # early stopping on the validation split (test numbers at that round)
+        extra.update(best_round=fed.best["round"], best_val_ppl_mean=fed.best["val_ppl_mean"],
+                     best_ppl_mean=fed.best["ppl_mean"], best_ppl_worst=fed.best["ppl_worst"],
+                     best_eval=fed.best["eval"])
     run.finish(final_ppl_mean=final["ppl_mean"], final_ppl_worst=final["ppl_worst"], final_eval=final,
                committed=fed.committed, attempts=fed.round_id, cum_bytes=fed.cum_bytes,
                final_model_sha256=fed.final_hash(), total_s=time.perf_counter() - t0, **extra)

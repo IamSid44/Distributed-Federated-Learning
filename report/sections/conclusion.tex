@@ -1,0 +1,40 @@
+\section{Conclusion}\label{sec:conclusion}
+
+We built a federated learning system from first principles around the distributed-systems problems
+federated learning hides, and checked every guarantee on every run.
+
+\paragraph{Fault tolerance.} A three-replica Raft log of round metadata, fencing by
+$(\mathrm{term},\mathrm{round\_id})$, re-offered idempotent submissions and deterministic fixed-point
+aggregation let a new leader finish any round its predecessor started: killing the leader in each of
+eight phases gave 80 of 80 runs that pass C1--C9, and every plain-mode failover reproduced the
+no-fault model bit for bit. A 200-round CIFAR-10 run with SecAgg+ under mixed chaos kept every checker
+green. Where it stops: SecAgg rounds whose leader dies during key exchange abort, the missing
+pre-vote costs avoidable elections, and cross-run reproducibility holds only when timing faults leave
+round membership unchanged.
+
+\paragraph{Secure aggregation.} Committing each group's survivor set through Raft before unmasking,
+and persisting the revealed share type on each client, keeps the never-both rule across leader
+changes. SecAgg+ makes per-client cost logarithmic in the group size (slope 0.20 against 1.04), but
+aborts most rounds once 30\% of clients drop out. SecAgg hides who contributed, not what a batch
+contained: a sum of single-image updates still inverts at initialization.
+
+\paragraph{Robustness.} On CIFAR-10 only Krum and Multi-Krum stopped a backdoor, at a clean-accuracy
+cost, and ALIE hurt robust rules more than plain averaging. Under secure aggregation the group size
+is a privacy dial that is also a robustness dial: the poisoned-group fraction follows $1-(1-f)^g$,
+and robustness falls with it.
+
+\paragraph{Privacy.} DP-FedAvg is affordable only with large cohorts (MNIST keeps 96.7\% at
+$\varepsilon=5.7$ with 100 clients per round, 53\% with 20), and distributed noise sized for dropouts
+costs a little more than central noise.
+
+\paragraph{Extensions.} Federated LoRA cuts bytes per round by two to three orders of magnitude
+($150\times$ for FFA-LoRA against full fine-tuning on 1.5B, $450\times$ for naive LoRA on flat
+adapters), and a deployed FFA-LoRA adapter is bit-identical to its emulated twin. FedBuff reached the
+same accuracy $10\times$ faster than synchronous FedAvg under faults, and ran deployed with every
+checker green. Exact unlearning equals retraining bit for bit at two thirds of its cost. Error
+feedback helps biased compressors and hurts unbiased ones, and in gossip learning the spectral gap
+predicts consensus far better than it predicts accuracy.
+
+Each mechanism holds where its assumptions hold, and each experiment located the point where it
+stops: a semi-honest server, enough survivors per neighbourhood, enough groups for the robust rule,
+and enough clients per round for the noise.

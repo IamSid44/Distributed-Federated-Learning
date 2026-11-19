@@ -57,6 +57,7 @@ def test_registry_paths_exist():
     ("E10", "smoke", 1),
     ("E10", "sweep_0.5b", 10),
     ("E10", "headline_1.5b", 15),
+    ("E10", "headline_es", 15),
     ("E11", None, (4 * 2 + 2) * 3),       # 4 methods x {clean, faulty} + 2 DP extras, 3 seeds
     ("E11", "deploy", 2 * 3),             # sync and async deployments, 3 seeds
     ("E12", None, 7 * 3),

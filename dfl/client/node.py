@@ -53,6 +53,7 @@ import numpy as np
 import torch
 
 from dfl.blobstore.pool import BlobPool
+from dfl.common.cpus import client_threads
 from dfl.common.seeds import rng, set_global_determinism
 from dfl.common.serialize import bytes_to_vector, vector_to_bytes
 from dfl.config import config_hash, load_config
@@ -100,7 +101,7 @@ class ClientNode:
         self.seed = int(cfg["seed"])
         set_global_determinism(self.seed)
         n = int(cfg["clients"]["n"])
-        torch.set_num_threads(max(1, (os.cpu_count() or 2) // (n + 1)))
+        torch.set_num_threads(client_threads(n))  # within this job's CPUs, not the whole machine
 
         dev = self.dcfg["client_device"]
         if dev == "auto":
@@ -267,11 +268,12 @@ class ClientNode:
             log.info("%s joined (n=%d, term=%d)", self.cid, len(self.shard), reply.term)
             self._event(kind="joined", term=reply.term)
             self._resubmit_refenced()
-            hb = asyncio.create_task(self._heartbeats())
             finished = False
+            self.leader_suspect = False
+            stream = self.stub.Subscribe(pb.SubscribeRequest(client_id=self.cid,
+                                                             highest_term_seen=self.highest_term))
+            hb = asyncio.create_task(self._heartbeats(stream))
             try:
-                stream = self.stub.Subscribe(pb.SubscribeRequest(client_id=self.cid,
-                                                                 highest_term_seen=self.highest_term))
                 async for ev in stream:
                     if await self._dispatch(ev):
                         finished = True
@@ -279,6 +281,9 @@ class ClientNode:
             except grpc.aio.AioRpcError as e:
                 log.warning("%s: stream to coordinator lost (%s); finding the leader", self.cid,
                             e.code().name)
+            except asyncio.CancelledError:
+                if not self.leader_suspect:  # a real cancellation of this task, not our detector
+                    raise
             finally:
                 hb.cancel()
                 await ch.close()
@@ -295,15 +300,30 @@ class ClientNode:
             if r not in self.inflight and self._has_newer_fence(req):
                 asyncio.create_task(self._submit(req, resubmit=True))
 
-    async def _heartbeats(self) -> None:
+    async def _heartbeats(self, stream=None) -> None:
+        """Heartbeats double as the client's leader failure detector. A leader cut off by a silent
+        partition never breaks the Subscribe stream, so without this a client keeps retrying its
+        update against a node that can no longer commit anything, and the new leader's round runs
+        out of time without it. After `deploy.leader_misses` consecutive heartbeats that fail or
+        are answered NOT_LEADER, the stream is cancelled and run() finds the leader again."""
         period = float(self.dcfg["heartbeat_s"])
+        timeout = max(period, float(self.dcfg["rpc_timeout_s"]))  # a slow link is not a dead leader
+        limit = int(self.dcfg.get("leader_misses", 2))
+        misses = 0
         while True:
             try:
-                await self.stub.Heartbeat(pb.HeartbeatRequest(client_id=self.cid,
-                                                              highest_term_seen=self.highest_term),
-                                          timeout=period)
+                reply = await self.stub.Heartbeat(pb.HeartbeatRequest(client_id=self.cid,
+                                                                      highest_term_seen=self.highest_term),
+                                                  timeout=timeout)
+                misses = 0 if reply.ack.status == pb.ACCEPTED else misses + 1
             except grpc.aio.AioRpcError:
-                pass
+                misses += 1
+            if limit > 0 and misses >= limit and stream is not None:
+                self.leader_suspect = True
+                self._event(kind="leader_suspect", misses=misses)
+                log.warning("%s: %d heartbeats unanswered or refused; finding the leader", self.cid, misses)
+                stream.cancel()
+                return
             await asyncio.sleep(period)
 
     async def _dispatch(self, ev: pb.CoordinatorEvent) -> bool:

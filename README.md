@@ -1,8 +1,46 @@
 # Distributed Federated Learning
 
-Topic 26 course project: federated learning with a Raft-replicated coordinator,
-secure aggregation, differential privacy and Byzantine robustness, built from scratch
-(no FL framework), plus federated LoRA fine-tuning of a small language model.
+Distributed Systems course project (Topic 26) by Siddarth Gottumukkula and Shlok Sand.
+
+Federated learning with a Raft-replicated coordinator, secure aggregation that survives
+coordinator failover, differential privacy and Byzantine-robust aggregation, built from scratch
+(no FL framework; libraries supply primitives only: PyTorch, gRPC, `cryptography`, Opacus,
+Hugging Face). Around this core: asynchronous FedBuff, federated LoRA fine-tuning of a language
+model, unlearning, update compression, and gossip learning with SWIM membership.
+
+The thesis: federated learning hides four distributed-systems problems (the server is a single
+point of failure, the server is a privacy risk, clients can lie, clients are slow and flaky). Each
+is a guarantee we state precisely, implement with a classic mechanism (consensus, fencing,
+idempotency, threshold cryptography, robust aggregation, deadlines), check automatically on every
+run (invariants C1 to C10), and break on purpose (failpoints and a userspace chaos engine).
+
+## Where to read
+
+| | |
+|---|---|
+| [report/main.pdf](report/main.pdf) | Final report (LaTeX sources in `report/main.tex`, `report/sections/`) |
+| [report/REPORT.md](report/REPORT.md) | The full results write-up: every experiment, number and caveat, with the status table |
+| [docs/README.md](docs/README.md) | Documentation, from first principles to the code: Raft and the round protocol, privacy and robustness, extensions, operations, every experiment |
+| [figures/README.md](figures/README.md) | Index of every result figure and summary table, and the script that makes it |
+| [scripts/demo/README.md](scripts/demo/README.md) | Runbook for the six-act live demo |
+| [DFL_Writeup.pdf](DFL_Writeup.pdf) | The original proposal (Appendix C of the report compares it with what was delivered) |
+
+## Headline results
+
+All measured on the final code, 3 seeds unless stated; deployed runs on 1 to 5 SLURM CPU nodes.
+
+| | Result |
+|---|---|
+| Emulation = deployment (E0) | In-process emulation and a 10-process gRPC deployment give bit-identical models (3 of 3 seeds); the same holds for deployed FedLoRA adapters |
+| Leader failover (E5) | Leader killed in each of 8 phases, plain and SecAgg: 80 of 80 runs pass every checker; new leader in 1.1–1.7 s, next commit 1.7–6.2 s later |
+| Raft | Our own Raft passes 10,000 randomized fault schedules (3 replicas) and 2,000 (5 replicas); 5 planted bugs are each caught |
+| Integration run | 200 SecAgg+ rounds on CIFAR-10 under repeated leader kills, partitions, pauses and client crashes: all checkers green (24 leader terms, 3,995 updates counted once, 200 aggregates recomputed bit for bit) |
+| Secure aggregation (E7) | SecAgg+ per-client cost grows logarithmically (log-log slope 0.2 vs 1.0 for classic); its price is aborts above about 10% dropout |
+| Privacy vs robustness (E6) | Robust aggregation over SecAgg groups of size g faces 1 − (1 − f)^g poisoned groups, matched within 2 points by measurement |
+| Byzantine robustness (E8) | On CIFAR-10 only Krum and Multi-Krum stop a backdoor (ASR 4–6% vs 98% undefended), at a clean-accuracy cost; MNIST results do not transfer |
+| Async FedBuff (E11) | Deployed: 97% accuracy in 14 s vs 36 s for synchronous FedAvg with stragglers |
+| Federated LoRA (E10) | Qwen2.5-1.5B on Dolly-15k: all rules 4–5% below the base model's perplexity and within 0.05 of each other; LoRA uploads 1/84 of full fine-tuning's bytes |
+| Unlearning (E12) | Exact rollback reproduces full retraining bit for bit in 21 of 21 runs at 0.67 of the cost |
 
 ## Setup
 
@@ -153,8 +191,12 @@ Attackers are `attack.clients` (explicit indices) or `attack.fraction` (a seeded
 | `dfl/exp.py`, `dfl/grid.py` | Experiment runner by ID (`experiments/registry.yaml`) and the resumable, shardable grid runner |
 | `dfl/unlearning.py` | E12: exact rollback vs FedEraser vs retrain |
 | `experiments/` | YAML configs per experiment (E0 to E14), `chaos/` scenarios, `demo/` configs, `registry.yaml` |
-| `analysis/` | Plot scripts, one per figure |
-| `figures/` | Committed result figures and summary tables |
+| `analysis/` | Analysis scripts, one per experiment (`systems.py`: the integration run's systems view) |
+| `figures/` | Committed result figures and summary tables ([index](figures/README.md)) |
+| `report/` | Final report (`main.pdf`, LaTeX sources) and the Markdown results write-up `REPORT.md` |
+| `docs/` | Documentation chapters and glossary ([start here](docs/README.md)) |
+| `tests/` | Unit and property tests (`pytest`) |
 | `scripts/slurm/` | sbatch scripts: deploy, grid arrays, Raft simulator, SecAgg benchmark, FedLoRA |
+| `scripts/server/` | How the experiment batches were run: GPU-server tmux lanes and work queue, cluster batch submission |
 | `scripts/demo/` | The live demo driver, its per-act wrappers and the runbook |
 | `deploy/docker/` | Optional Docker extra (Linux with root): image and compose file for the node agents |

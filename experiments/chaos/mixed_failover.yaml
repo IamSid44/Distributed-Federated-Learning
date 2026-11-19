@@ -1,0 +1,24 @@
+# mixed.yaml without its two link-shaping faults (a 2 s +- 0.5 s delayed client and a bandwidth-starved one):
+# the leader failures, the leader partition and a permanent client crash only. Two runs of this scenario must
+# reproduce the same final model (C10). With the shaped links they need not: a client whose heartbeats arrive
+# near the liveness timeout, or whose update lands near the deadline, can be in one run's cohort and not in the
+# other's (observed in the WS0 gate runs of 18 Nov 2026; every run is still correct on its own, C1-C9).
+#   CONFIG=experiments/e5/base.yaml SCENARIO=experiments/chaos/mixed_failover.yaml \
+#       OVERRIDES="name=chaos_failover rounds=50 round.deadline.fixed_s=60" sbatch --nodes=3 scripts/slurm/deploy.sbatch
+name: mixed_failover
+seed: 50
+failpoints:
+  - {round: 8, point: after_aggregated}     # leader dies mid-round
+  - {round: 27, point: after_committed}     # leader dies right after a commit
+  - {round: 33, point: after_open}          # leader dies right after opening a round
+timeline:
+  - at_phase: {round: 14, phase: collecting}   # leader cut off from the other replicas while collecting
+    action: partition
+    target: leader
+    for: 20
+  - at_round: 38
+    action: heal
+  - at_round: 42                            # a client crashes for good
+    action: kill
+    target: proc:client1
+    restart_after: never

@@ -109,6 +109,22 @@ def test_lora_spec_matches_the_client_trainer(tmp_path, method):
         spec.train(v, None, None)
 
 
+def test_offloaded_context_drops_callables_and_pickles():
+    import pickle
+
+    from dfl.interfaces import RoundContext
+    from dfl.workloads import _picklable
+
+    r, aborted = 3, set()
+    ctx = RoundContext(r, 0, torch.zeros(4), {"seed": 0}, client_id="c000", n_samples=8)
+    ctx.extra.update(should_stop=lambda: r in aborted, max_steps=5)  # the client's closure is local
+    with pytest.raises((AttributeError, pickle.PicklingError)):
+        pickle.dumps(ctx)
+    out = pickle.loads(pickle.dumps(_picklable(ctx)))
+    assert out.extra == {"max_steps": 5} and out.round_id == r and torch.equal(out.global_model, ctx.global_model)
+    assert "should_stop" in ctx.extra  # the parent's context is left untouched
+
+
 @needs_tiny
 def test_offloaded_trainer_under_gpu_lock_matches_in_process(tmp_path):
     from dfl.common.gpulock import gpu_lock
@@ -126,6 +142,7 @@ def test_offloaded_trainer_under_gpu_lock_matches_in_process(tmp_path):
     fl = fedlora_settings(cfg)
     v0 = LoRASpec(fl, 0).init_model(0)
     ctx = RoundContext(0, 0, v0, cfg, client_id=shard.client_id, n_samples=len(shard))
+    ctx.extra["should_stop"] = lambda: False  # as the deployed client sets it; must not reach the child
     trainer.device = "cpu"  # the child would pick CUDA when present; compare like with like
     delta, n, loss = trainer.train(v0, shard, ctx)  # a spawned child process, under the lock
     assert n == len(shard) and math.isfinite(loss) and trainer.lock_wait_s >= 0

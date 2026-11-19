@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -271,3 +272,11 @@ def test_lan_plan_is_portable_and_prints_every_machine():
     for h in hosts:
         assert f"python -m dfl.deploy.agent --plan runs/_plans/x.json --host {h}" in text
     assert "python -m dfl.deploy.slurm drive --plan runs/_plans/x.json --scenario experiments/chaos/smoke.yaml" in text
+
+
+def test_local_launch_dirs_differ_for_launches_in_the_same_second():
+    from dfl.deploy.local import proc_dir_name
+
+    a = proc_dir_name("20261118-154358")
+    assert a.startswith("20261118-154358-") and str(os.getpid()) in a
+    assert a != "20261118-154358"  # two jobs starting together on a shared FS used to share one directory

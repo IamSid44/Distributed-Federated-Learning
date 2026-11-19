@@ -10,6 +10,7 @@ latest `python -m dfl.privacy.shadow --prefix <tag_>e9` run: shadow-model MIA AU
 from __future__ import annotations
 
 import json
+import re
 import sys
 from pathlib import Path
 
@@ -116,7 +117,9 @@ def inversion() -> None:
 
 def shadow(pfx: str, tag: str) -> None:
     """Shadow-model MIA AUC (dfl.privacy.shadow) next to the loss-threshold AUC, per grid point."""
-    runs = sorted(d for d in RUNS.glob(f"*_{pfx}shadow") if (d / "results.json").exists())
+    # run dirs are <stamp>_<name>_<hash8>; match the name exactly so "e9shadow" does not also pick "cifar_e9shadow"
+    pat = re.compile(rf"^\d{{8}}-\d{{6}}_{re.escape(pfx)}shadow_[0-9a-f]{{8}}$")
+    runs = sorted(d for d in RUNS.iterdir() if pat.match(d.name) and (d / "results.json").exists())
     if not runs:
         print(f"no {pfx}shadow run (python -m dfl.privacy.shadow --prefix {pfx})")
         return

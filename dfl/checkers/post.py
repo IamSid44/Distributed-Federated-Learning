@@ -171,6 +171,10 @@ def c2(v: RunView):
 def c3(v: RunView):
     lr = float(v.cfg["aggregation"]["server_lr"])
     agg = build_aggregator(v.cfg["aggregation"])
+    is_async = bool(v.cfg.get("async", {}).get("enabled", False))
+    exponent = float(v.cfg.get("async", {}).get("staleness_exponent", 0.5))
+    if is_async:
+        from dfl.workloads import staleness_scale
     checked = 0
     for r in sorted(v.sm.rounds.values(), key=lambda x: x.round_id):
         if r.phase != Phase.COMMITTED:
@@ -182,8 +186,13 @@ def c3(v: RunView):
         if not torch.equal(new_v, base_v + lr * res_v):
             return FAIL, f"round {r.round_id}: new model != base + lr * logged aggregate"
         if not r.secagg:  # recompute the aggregate from the logged accepted updates
-            inputs = [WeightedInput(c, bytes_to_vector(v.blob(a.update_hash)), a.weight)
-                      for c, a in sorted(r.accepted.items())]
+            inputs = []
+            for c, a in sorted(r.accepted.items()):
+                vec = bytes_to_vector(v.blob(a.update_hash))
+                tau = r.staleness(a.base_round, v.sm.rounds) if is_async else 0
+                if tau:  # async FedBuff: the leader scales a stale update by s(tau), as in _plain_inputs
+                    vec = vec * staleness_scale(tau, exponent)
+                inputs.append(WeightedInput(c, vec, a.weight))
             again = agg.aggregate(inputs, RoundContext(r.round_id, int(v.cfg["seed"]), base_v, v.cfg))
             if not torch.equal(again, res_v):
                 return FAIL, f"round {r.round_id}: recomputed aggregate differs from the logged one"

@@ -1,0 +1,119 @@
+\section{Discussion}\label{sec:discussion}
+
+\subsection{What worked}
+
+\paragraph{Determinism as a verification tool.} Deriving every random draw from (seed, client,
+round) and summing fixed-point encodings in client-id order turned three hard questions into hash
+comparisons: does deployment behave like emulation (E0, and E10 for an LLM adapter), does a new
+leader finish a round exactly as the old one would have (C3, and 30 of 30 plain-mode failovers
+bit-identical to the no-fault run), and does exact unlearning equal retraining (21 of 21 runs). The
+same property makes C3 a recomputation rather than a plausibility check.
+
+\paragraph{Consensus for the dangerous decision only.} The one decision secure aggregation cannot
+get wrong, which clients survived, is exactly the one committed through Raft before any unmask
+request (C9), and each client enforces the never-both rule locally (C7). Tensors stay out of the log:
+3.1\,kB of log per round against 30\,MB of data, so the replicated state machine never became the
+bottleneck and needed no snapshots.
+
+\paragraph{Breaking things on purpose.} The chaos engine found four liveness gaps that no unit test
+had found (Section~\ref{sec:eval-ws0}), and the code audit found bugs no run had triggered
+(Table~\ref{tab:audit}). Making failpoints committed \code{ChaosMark} entries made fault injection
+itself deterministic across machines and leaders.
+
+\subsection{Lessons}
+
+\begin{itemize}
+  \item \textbf{Safe is not live.} Every experiment kept safety, but liveness is a separate,
+    measurable property: $K=18$ of 20 stalls a run under stragglers (E4); SecAgg+ aborts most rounds
+    at 30\% dropout (E7); the missing pre-vote cost 7 avoidable leader changes in the integration
+    run; and C10 holds across runs only when timing faults do not change round membership.
+  \item \textbf{Grouping amplifies poisoning.} The privacy group size $g$ raises the effective
+    attacker fraction to $1-(1-f)^g$, and the measured poisoned fraction matched the formula within
+    2 points (E6).
+  \item \textbf{Robust rules degenerate with few inputs.} With 4 group means, median and trimmed mean
+    are the same function, and with 2 both are the mean; Krum tolerates no poisoned group at all.
+  \item \textbf{Robustness does not transfer from easy data.} Median and trimmed mean stop the
+    backdoor on MNIST and fail on CIFAR-10, and ALIE hurts robust rules more than plain FedAvg (E8).
+  \item \textbf{Distributed DP over-noises.} Noise sized for $K$ survivors is $\sqrt{\text{cohort}/K}$
+    too large when everyone survives, a visible accuracy cost (E9).
+  \item \textbf{Stragglers cost time even when accuracy is unchanged}, and asynchrony removes that
+    cost: FedBuff reached the same accuracy $10\times$ faster under faults (E11).
+  \item \textbf{Measure the schedule, not only the method.} A first E10 headline compared rules
+    after a fixed 50 rounds, when they had all over-trained; its ranking was the ranking of
+    over-training. With early stopping on a validation split the rules end within 0.05 perplexity of
+    each other, and bytes are what separates them.
+\end{itemize}
+
+\subsection{What did not match the plan}
+Appendix~\ref{app:proposal} maps the proposal to the delivered system in full. In short: deployed
+results ran on a SLURM CPU cluster and a GPU server rather than Docker containers on laptops; fault
+injection is a userspace TCP proxy rather than \code{tc netem} or Toxiproxy, because the cluster
+grants no root; Raft snapshots, membership changes and pre-vote were not built, nor was re-keying a
+SecAgg round after a takeover during key exchange; and C10 holds only under identical round
+membership. The two expectations that did not hold are that sample weighting and FedProx would
+partly close the non-IID gap (E2) and, on CIFAR-10, that median and trimmed mean would stop a
+backdoor (E8).
+
+\subsection{Limitations}\label{sec:limitations}
+
+\begin{itemize}
+  \item \textbf{Client-side clipping.} A malicious client can skip clipping and DP noise, and under
+    SecAgg the server cannot check norms. Our defense is robust aggregation across group sums, which
+    E6 shows weakens as groups grow. Zero-knowledge norm proofs~\cite{burkhalter2023rofl} are the
+    real fix; they are out of scope.
+  \item \textbf{Honest-but-curious server only; semi-honest SecAgg.} There are no signatures on key
+    advertisements and no consistency check round. A malicious server could lie about survivor sets;
+    the committed survivor set protects against a \emph{failing} server, not a lying one.
+  \item \textbf{Client-reported weights.} Under SecAgg the client pre-scales its update by its own
+    weight; the server only checks the weight against the sample count the client also reports.
+  \item \textbf{FLTrust assumes clean server data.} It needs a small clean root dataset (100 samples
+    here, carved from the held-out test data), which sits uneasily with ``the server never sees
+    data''.
+  \item \textbf{Grouping amplifies poisoning.} Robust aggregation over SecAgg groups faces a
+    poisoned-group fraction of $1-(1-f)^g$ and needs enough groups to work at all; with SecAgg on,
+    the validator requires at least two groups for a robust rule.
+  \item \textbf{Continuous-noise approximation.} Distributed DP adds Gaussian noise and then rounds
+    to the fixed-point grid, while the accountant analyses the continuous Gaussian; the Distributed
+    Discrete Gaussian mechanism~\cite{kairouz2021ddg} would make this exact. Noise sized for $K$
+    survivors over-noises by $\text{cohort}/K$ in variance when everyone survives.
+  \item \textbf{Data plane.} The blob store accepts a write that reached only one of its two nodes;
+    anti-entropy re-replicates it when the other node returns, but a disk lost before that loses the
+    blob.
+  \item \textbf{Raft scope.} No snapshots or log compaction, no membership changes, no pre-vote
+    (CheckQuorum and the Section~6 vote rule stop a returning node from winning votes, but its higher
+    term still forces one election through its reply to the leader's next heartbeat). SecAgg rounds
+    whose leader dies during key exchange abort rather than re-key.
+  \item \textbf{Cross-run reproducibility (C10) needs identical membership.} Two runs of the same
+    scenario agree only if every round has the same contributors; timing faults (deadlines,
+    re-joins after a partition) legitimately change that.
+  \item \textbf{E10 perplexity differences are small.} The four rules end within 0.05 perplexity
+    of each other on 3 seeds, so the ranking among them is not significant; the byte comparison is
+    the robust result. The centralized LoRA reference trains far more per round than any client and
+    over-trains after round 1, so it is not an upper bound. Our first, 50-round schedule over-trained
+    every rule; the reported numbers use early stopping on a validation split.
+\end{itemize}
+
+\subsection{Threats to validity}
+
+\begin{itemize}
+  \item \textbf{Easy data and small models.} MNIST separates few methods (E1--E4), so CIFAR-10 (and
+    FEMNIST for E1) are reported next to it wherever the two differ; robustness results in particular
+    do not transfer from MNIST. The CNNs are small and the LLM runs are short.
+  \item \textbf{Seeds.} Three seeds per configuration, except the E10 0.5B sweep (one), the E10
+    flat-adapter grid (two), E5 (five trials per point), SWIM (five seeds) and E7 (deterministic cost
+    measurements). Differences inside the seed spread (most of E2) are not claimed as effects.
+  \item \textbf{Simulated and shared-cluster timing.} E4 and the E11 emulation use a simulated clock.
+    Deployed timings come from a shared cluster and vary from run to run; failover times reflect the
+    1--2\,s election timeout, and the Raft simulator uses shorter timeouts (150--300\,ms) than the
+    deployment.
+  \item \textbf{Deployment environment.} Deployed results ran on 1--5 SLURM CPU nodes, one process
+    per role, with faults injected per link by userspace proxies, and E10 on one GPU server; we did
+    not test a real wide-area network.
+  \item \textbf{Privacy accounting.} The RDP accountant assumes Poisson sampling of clients; we sample
+    a fixed-size cohort without replacement, the usual approximation.
+  \item \textbf{Inversion is a worst case.} E9's attack uses one SGD step at initialization with
+    labels known. It shows what can leak, not what typically does.
+  \item \textbf{Membership inference at chance.} The MIA results cannot show DP's protection because
+    even the non-private models leak at chance level; the canary experiment (E12) is the only
+    setting where membership is measurably exposed.
+\end{itemize}

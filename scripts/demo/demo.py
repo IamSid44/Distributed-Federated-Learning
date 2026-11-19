@@ -358,8 +358,10 @@ class Demo:
         env = self.env(push)
         if match_client_threads:
             # Bit-identity depends on the intra-op thread count (conv reductions are split across threads):
-            # deployment clients call torch.set_num_threads(cpu // (n + 1)), so the reference must use the same.
-            env["OMP_NUM_THREADS"] = str(max(1, (os.cpu_count() or 2) // (self.clients + 1)))
+            # deployment clients call torch.set_num_threads(client_threads(n)), so the reference must use the same.
+            from dfl.common.cpus import client_threads
+
+            env["OMP_NUM_THREADS"] = str(client_threads(self.clients))
             say(dim(f"(OMP_NUM_THREADS={env['OMP_NUM_THREADS']}: the thread count the deployed clients use)"))
         code, text = stream(cmd, env, self.work / f"{name}.log")
         m = re.findall(r"-> (.+)\s*$", text, re.M)

@@ -182,6 +182,10 @@ experiments:
         hardware: gpu
         steps: [{kind: fedlora, grid: experiments/e10/headline_1.5b.yaml}]
         analysis: [{script: analysis/e10.py, args: [--prefix, e10h]}]
+      headline_es:  # the 1.5B headline, 20 rounds, early stopping on a validation split
+        hardware: gpu
+        steps: [{kind: fedlora, grid: experiments/e10/headline_1.5b_es.yaml}]
+        analysis: [{script: analysis/e10.py, args: [--prefix, e10hv]}]
       flat:         # deployable flat adapters on 6 text domains: naive / FFA / FLoRA / full / local, ranks
         hardware: gpu
         steps: [{kind: fedlora, runner: flat, grid: experiments/e10/flat_grid.yaml}]

@@ -290,3 +290,50 @@ def test_main_exit_code_reflects_tampering(tmp_path, capsys):
     out = json.loads((run.dir / "checks.json").read_text())
     assert out["C4"][0] == post.FAIL
     assert "C4" in capsys.readouterr().out
+
+
+# ---------------------------------------------------------------- C3, async FedBuff
+def _async_view(stale_scaled: bool, async_enabled: bool):
+    """Two committed rounds; round 1 holds one fresh update and one trained on round 0's base model
+    (tau = 1), which the leader scales by s(1) = 2^-0.5 before the weighted mean."""
+    from types import SimpleNamespace
+
+    from dfl.coordinator.state import Phase, RoundState
+    from dfl.workloads import staleness_scale
+
+    cfg = {"aggregation": AGG_CFG, "seed": 7, "async": {"enabled": async_enabled, "staleness_exponent": 0.5}}
+    agg = build_aggregator(AGG_CFG)
+    store: dict[str, torch.Tensor] = {}
+
+    def put(v: torch.Tensor) -> str:
+        h = hashlib.sha256(vector_to_bytes(v)).hexdigest()
+        store[h] = v
+        return h
+
+    base0, u0 = _vec(0), _vec(1)
+    res0 = agg.aggregate([WeightedInput("c0", u0, 1.0)], RoundContext(0, 7, base0, cfg))
+    base1 = base0 + res0
+    fresh, stale = _vec(2), _vec(3)
+    scaled = stale * staleness_scale(1, 0.5) if stale_scaled else stale
+    res1 = agg.aggregate([WeightedInput("c0", fresh, 1.0), WeightedInput("c1", scaled, 1.0)],
+                         RoundContext(1, 7, base1, cfg))
+    rounds = {
+        0: RoundState(0, put(base0), ["c0"], 0, "", False, Phase.COMMITTED,
+                      accepted={"c0": Accepted(put(u0), 1, 1.0)}, result_hash=put(res0), model_hash=put(base1)),
+        1: RoundState(1, put(base1), ["c0", "c1"], 0, "", False, Phase.COMMITTED,
+                      accepted={"c0": Accepted(put(fresh), 1, 1.0, base_round=1),
+                                "c1": Accepted(put(stale), 1, 1.0, base_round=0)},
+                      result_hash=put(res1), model_hash=put(base1 + res1)),
+    }
+    return SimpleNamespace(cfg=cfg, sm=SimpleNamespace(rounds=rounds),
+                           blob=lambda h: vector_to_bytes(store[h]) if h in store else None)
+
+
+def test_c3_recomputes_async_rounds_with_the_staleness_discount():
+    status, detail = post.c3(_async_view(stale_scaled=True, async_enabled=True))
+    assert status == post.PASS and "2 committed rounds" in detail, detail
+
+
+def test_c3_flags_an_async_round_that_skipped_the_staleness_discount():
+    status, detail = post.c3(_async_view(stale_scaled=False, async_enabled=True))
+    assert status == post.FAIL and "round 1" in detail
