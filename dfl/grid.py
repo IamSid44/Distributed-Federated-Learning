@@ -136,6 +136,59 @@ def run_one(runner: str, base: str, name: str, seed: int, ov: list[str]) -> None
         run_seed(seed, [f"name={name}", *ov], base=base)
 
 
+def release_gpu_cache() -> None:
+    """Hand the caching allocator's memory back after a run. A long-lived worker otherwise keeps the
+    peak of its largest run (E9 with 500 clients per round: ~19 GB) while it runs small ones, and other
+    processes sharing the GPU run out of memory."""
+    import gc
+
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:  # noqa: BLE001  (no GPU or no torch: nothing to release)
+        pass
+
+
+RESERVE_TTL_S = 900.0
+
+
+def _reserved(path: str | None) -> bool:
+    """A higher-priority job (an E10 lane) holds the GPU's reservation file: it is about to load a model."""
+    if not path:
+        return False
+    try:
+        return time.time() - os.stat(path).st_mtime < RESERVE_TTL_S  # a stale file (crashed lane) is ignored
+    except OSError:
+        return False
+
+
+def wait_for_gpu_memory(min_free_gb: float, poll_s: float = 30.0, max_wait_s: float = 4 * 3600.0,
+                        yield_file: str | None = None) -> float:
+    """Block until the visible GPU has min_free_gb free (DFL_GPU_MIN_FREE_GB), so a worker on a shared
+    GPU waits instead of starting a run that would die of CUDA OOM, and while `yield_file` (DFL_GPU_YIELD_FILE)
+    is fresh, so a big job that reserved the GPU gets the memory first. Returns the seconds waited; gives up
+    (and lets the run try) after max_wait_s."""
+    if min_free_gb <= 0 and not yield_file:
+        return 0.0
+    try:
+        import torch
+
+        if not torch.cuda.is_available():
+            return 0.0
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < max_wait_s:
+            free, _ = torch.cuda.mem_get_info()
+            if free / 1e9 >= min_free_gb and not _reserved(yield_file):
+                break
+            time.sleep(poll_s)
+        return time.monotonic() - t0
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
 def run_isolated(runner: str, base: str, name: str, seed: int, ov: list[str]) -> None:
     """run_one in a fresh interpreter (grid key `isolate: true`): its memory (a GPU model) is freed."""
     job = json.dumps({"runner": runner, "base": base, "name": name, "seed": seed, "ov": ov})
@@ -261,7 +314,10 @@ def main(argv: list[str] | None = None) -> None:
                 release(claim)
                 print(f"[{i}/{len(todo)}] {name} seed={seed}: claimed elsewhere, skipped", flush=True)
                 continue
-        print(f"[{i}/{len(todo)}] {name} seed={seed}", flush=True)
+        waited = wait_for_gpu_memory(float(os.environ.get("DFL_GPU_MIN_FREE_GB", "0")),
+                                     yield_file=os.environ.get("DFL_GPU_YIELD_FILE") or None)
+        print(f"[{i}/{len(todo)}] {name} seed={seed}" + (f" (waited {waited:.0f}s for GPU memory)" if waited > 1
+                                                          else ""), flush=True)
         try:
             (run_isolated if grid.get("isolate") else run_one)(runner, base, name, seed, ov)
         except Exception:  # one broken run must not take the rest of the grid down
@@ -272,6 +328,7 @@ def main(argv: list[str] | None = None) -> None:
             print(f"   FAILED: {name} seed={seed} (continuing)", flush=True)
         finally:
             release(claim)
+            release_gpu_cache()
     if failures:
         print(f"{len(failures)} run(s) failed: {failures}", flush=True)
         sys.exit(1)

@@ -1,0 +1,134 @@
+\section{Reproducing every figure}\label{app:reproduce}
+
+Each figure is produced by \code{analysis/<exp>.py} from the run directories under \code{runs/}, and
+each summary CSV next to a figure lists the run id of every run behind it. Each run directory holds
+the fully resolved config (and its hash), git SHA, seed, split manifest and hash, per-round metrics,
+and the final model hash. Every experiment runs by ID through \code{experiments/registry.yaml}:
+\code{python -m dfl.exp <ID> [--variant V] [--seeds ...]} runs the steps and then the analysis
+script; \code{--dry-run} lists the runs, \code{--backend slurm} prints the \code{sbatch} commands, and
+\code{python -m dfl.exp --list} shows every variant with its run count. Table~\ref{tab:reproduce}
+lists the commands.
+
+\begin{table}[htbp]
+\centering\footnotesize
+\caption{One command per experiment.}\label{tab:reproduce}
+\begin{tabularx}{\linewidth}{@{}l Y@{}}
+\toprule
+Experiment & Command \\
+\midrule
+E0 & \code{python -m dfl.exp E0} (= \code{python -m dfl.deploy.experiments e0 --seeds 0 1 2}) \\
+E1 & \code{python -m dfl.exp E1} (MNIST), \code{--variant cifar}, \code{--variant femnist} \\
+E2, E3, E4, E6, E8 & \code{python -m dfl.exp <ID>} (MNIST), \code{--variant cifar} \\
+E5 & \code{python -m dfl.exp E5} (failpoints, = \code{python -m dfl.deploy.experiments e5 --trials 5}), \code{--variant chaos}, \code{--variant integration} \\
+E7 & \code{python -m dfl.exp E7} ($n\le40$, paper-size model), \code{--variant large} ($n$ to 1000) \\
+E9 & \code{python -m dfl.exp E9} (grid, inversion, shadow MIA), \code{--variant cifar}, \code{--variant inversion}, \code{--variant shadow} \\
+E10 & \code{python -m dfl.exp E10 --variant headline\_es} (early-stopping headline; also \code{sweep\_0.5b}, \code{smoke}, \code{headline\_1.5b}); flat grid: \code{python -m dfl.fedlora.run\_flat --grid experiments/e10/flat\_grid.yaml} (= \code{--variant flat}); deployed: \code{python -m dfl.exp E10 --variant deploy} (\code{deploy\_smoke} on CPU) \\
+E11 & \code{python -m dfl.exp E11} (emulation), \code{--variant deploy} \\
+E12 & \code{python -m dfl.exp E12} \\
+E13 & \code{python -m dfl.exp E13} (CIFAR-10 uplink), \code{--variant gossip}, \code{--variant mnist} \\
+E14 & \code{python -m dfl.exp E14} (topologies), \code{--variant churn}, \code{--variant swim}, \code{--variant crash} \\
+WS0 gate & \code{python -m dfl.deploy.local --config experiments/e5/base.yaml --replicas 3 --hosts 3 --scenario experiments/chaos/mixed.yaml name=chaos\_mixed rounds=50} (twice), then \code{python -m dfl.checkers.post <first run> <second run>} \\
+Integration run, systems view & \code{python analysis/systems.py} (newest \code{*\_e5\_integration\_*} run, or \code{--run DIR}) \\
+Raft harness & \code{python -m dfl.exp RAFT} (= \code{python -m dfl.raft.sim --seeds 10000 --workers 8}, then 2,000 seeds with \code{--nodes 5}) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\section{The live demo}\label{app:demo}
+
+The demo has five acts plus an optional sixth. Each act is one chaos scenario starting from a
+pre-trained checkpoint and ending on the post-run and live checkers with one green or red banner.
+\code{python scripts/demo/demo.py prepare} runs once; then \code{python scripts/demo/demo.py act1}
+\dots{} \code{act6} each start the dashboard (\code{python -m dfl.obs.dashboard}) and stream the run
+into it; \code{scripts/demo/README.md} is the runbook.
+\begin{enumerate}
+  \item Emulation and a 3-replica deployment give the same final model hash.
+  \item The leader is killed at several phases, and the new one resumes from the log and recomputes
+    the same aggregate.
+  \item SecAgg+ with a client dying after sharing keys and the leader killed during unmasking; C7
+    and C9 stay green.
+  \item A backdoor under FedAvg against grouped robust aggregation, in emulation or, with
+    \code{act4 --deployed}, as real Byzantine client processes switched on by the scenario's
+    \code{byzantine} event, with the backdoor success rate live on the dashboard.
+  \item Mixed chaos (slow links, partitions, a kill and a pause) on three loopback hosts.
+  \item (Optional, GPU.) FedLoRA rounds through the same control plane, adapter bytes against
+    full-model bytes, and a prompt answered before and after.
+\end{enumerate}
+\code{demo.py record} and \code{replay} keep a recorded backup of every act.
+
+\section{The proposal against what was delivered}\label{app:proposal}
+
+The October 2026 proposal set seven goals, fourteen experiments (E0--E13) and five deliverables.
+Every goal and experiment was delivered; Table~\ref{tab:goals} says where.
+
+\begin{table}[htbp]
+\centering\footnotesize
+\caption{Proposal goals and where they are delivered.}\label{tab:goals}
+\begin{tabularx}{\linewidth}{@{}l Y l@{}}
+\toprule
+Goal & Delivered & Where \\
+\midrule
+G1 specification-complete FedAvg & coordinator and 5 clients over gRPC on separate SLURM nodes; IID, Dirichlet 0.1 / 0.5 / 1.0, two-class splits; round ids, deadlines, minimum participation $K$; centralized baseline; per-client bytes; FedProx & \S\ref{sec:eval-e0}, \S\ref{sec:eval-spec} \\
+G2 fault-tolerant control plane & own Raft (3 replicas), fencing, idempotent submissions, fixed-point deterministic aggregation; leader killed at every phase; Raft simulator 10,000 seeds & \S\ref{sec:design}, \S\ref{sec:eval-ft} \\
+G3 SecAgg under dropouts and failover & Bonawitz et al.\ with X25519, ChaCha20, Shamir; survivor set committed before unmasking (C9), share-type persistence (C7); SecAgg+ & \S\ref{sec:secagg}, \S\ref{sec:eval-e7} \\
+G4 Byzantine robustness & label flip, sign flip, backdoor, ALIE, adaptive; median, trimmed mean, Krum, Multi-Krum, norm clipping, FLTrust; robust aggregation over SecAgg groups of size $g$ & \S\ref{sec:eval-e8}, \S\ref{sec:eval-e6} \\
+G5 quantified privacy & DP-FedAvg, Opacus RDP accountant, central against distributed noise sized for $K$; gradient inversion; loss-threshold and shadow-model MIA & \S\ref{sec:eval-e9} \\
+G6 extensions & FedLoRA (naive, FFA, FLoRA, full; emulated and deployed); FedBuff (emulated and deployed); D-PSGD / AD-PSGD gossip with SWIM; compression with error feedback and CHOCO-gossip; exact and approximate unlearning & \S\ref{sec:eval-e10}--\S\ref{sec:eval-e14} \\
+G7 verifiable claims & checkers C1--C10 post-run, live versions of C1, C2, C4--C7, C9, liveness monitors; every fault from a seeded chaos scenario & \S\ref{sec:checkers}, \S\ref{sec:impl-chaos} \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Deviations, and why.}
+\begin{itemize}
+  \item \emph{Hardware.} The proposal planned Docker containers on our laptops, connected by a wired
+    switch, with no institute cluster. All deployed results ran instead on the institute's SLURM CPU
+    cluster (1--5 nodes, one process per role), and the GPU work on a shared GPU server. These give a
+    real network between nodes, more cores than our laptops, and room for the 1.5B model. Docker
+    remains an optional extra (\code{deploy/docker/}): it needs root, which the cluster does not
+    grant.
+  \item \emph{Fault injection.} \code{tc netem}, Toxiproxy and \code{docker kill} also need root or
+    containers. We built a userspace equivalent: a TCP proxy on every node that applies per-link
+    delay, jitter, bandwidth, loss and partitions, plus per-node agents that kill, pause and restart
+    processes (Section~\ref{sec:impl-chaos}).
+  \item \emph{Language model.} The proposal sized FedLoRA for GPT-2-class models up to 0.5B on laptop
+    GPUs. With the GPU server we ran Qwen2.5-0.5B and 1.5B.
+  \item \emph{Numbering.} The proposal's E13 (gossip and compression) is split into E13 (compression)
+    and E14 (gossip and SWIM). E5 has eight injection points rather than seven (two are SecAgg-only).
+  \item \emph{Seeds.} Three seeds per configuration everywhere, except the E10 0.5B sweep (one seed, a
+    scouting sweep), the E10 flat-adapter grid (two seeds), E7 (deterministic cost measurements, one
+    run per point; abort rates over 50 rounds per cell), E5 (five trials per point) and SWIM (five
+    seeds).
+  \item \emph{Not built.} Raft snapshots, membership changes and pre-vote (the integration run
+    measures what the missing pre-vote costs); re-keying a SecAgg round after a takeover during key
+    exchange (such rounds abort); the active-adversary SecAgg additions (outside the
+    honest-but-curious threat model).
+  \item \emph{C10 scope.} Cross-run reproducibility holds for runs with identical round membership,
+    not across runs with timing faults (Section~\ref{sec:eval-ws0}).
+\end{itemize}
+
+\begin{table}[htbp]
+\centering\footnotesize
+\caption{Expected results in the proposal against what we found.}\label{tab:expected}
+\begin{tabularx}{\linewidth}{@{}Y Y@{}}
+\toprule
+The proposal expected & Found \\
+\midrule
+FedAvg on IID reaches 95\% of centralized; the gap widens as $\alpha$ falls & yes: 99.97\% (MNIST) and 97.5\% (CIFAR-10) of centralized; up to 13.5 points lost under two-class skew (E1) \\
+sample weighting and FedProx partly close the gap & no: neither changes accuracy beyond the seed spread (E2) \\
+bytes per round $=2\cdot P\cdot b\cdot|S|$; more local epochs buy fewer rounds & exactly; $4\times$ fewer rounds on IID, much less under skew (E1, E3) \\
+deadlines with minimum participation keep rounds committing under a $5\times$ straggler & yes while $K$ leaves slack ($K\le14$ of 20); at $K=18$ rounds abort and one seed stalls (E4) \\
+failover in every phase: zero duplicates, identical result hashes & yes: 80 of 80 runs pass C1--C9; final model bit-identical in all plain runs; SecAgg kills during key exchange abort the round (E5) \\
+masked sums equal plain sums; SecAgg cost linear, SecAgg+ logarithmic & yes: slopes 1.04 against 0.20 in $n$; SecAgg+ pays with aborts above 10\% dropout (E7) \\
+robust aggregators cut backdoors at a clean-accuracy cost; the adaptive attacker beats some & yes, and on CIFAR-10 only Krum and Multi-Krum resist; ALIE hurts robust rules more than FedAvg (E8) \\
+DP is useful only with hundreds of clients per round & yes: 100 per round keeps MNIST at 96.7\% at $\varepsilon=5.7$; with 20 per round the same noise leaves 53\% (E9) \\
+federated LoRA cuts bytes per round by orders of magnitude & $150\times$ (FFA-LoRA against full fine-tuning, 1.5B) and $450\times$ (naive LoRA against full, flat adapters) (E10) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Milestones and deliverables.} Raft passed 10,000 seeds, and the 200-round integration run
+under mixed chaos had every checker green on 18 November, ahead of the 2 December milestone. Every
+experiment runs from one command with fixed seeds (Appendix~\ref{app:reproduce}). The ten checkers
+run after every deployed run. The live demonstration has five acts plus an optional sixth, with
+recorded backups (Appendix~\ref{app:demo}).

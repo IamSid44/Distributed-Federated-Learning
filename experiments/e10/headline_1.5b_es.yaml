@@ -1,0 +1,30 @@
+# E10 headline with early stopping: the 50-round headline (headline_1.5b.yaml) over-trained every rule
+# past its best held-out perplexity by round 10. This rerun trains 20 rounds, evaluates every round on
+# a validation split carved from the training data (100 per category, disjoint from the clients' shards
+# and from the test set), and reports the test perplexity at the round with the best validation
+# perplexity (meta best_*). Same model, split, methods and seeds as the 50-round headline.
+#   python -m dfl.fedlora.run --grid experiments/e10/headline_1.5b_es.yaml --index i
+base: base.yaml
+name: e10hv
+seeds: [0, 1, 2]
+fixed:
+  fedlora.model: Qwen/Qwen2.5-1.5B
+  rounds: 20
+  fedlora.eval_every: 1
+  fedlora.val_per_category: 100
+  fedlora.rouge_n: 0
+axes:
+  split:
+    onecat: {split.kind: one_category}
+  method:
+    naive: {fedlora.method: naive}
+    ffa: {fedlora.method: ffa}
+    flora: {fedlora.method: flora}
+    full: {fedlora.method: full, fedlora.lr: 1.0e-5}
+extra:
+  - {split: iid, method: central}
+extra_axes:
+  split:
+    iid: {split.kind: iid}
+  method:
+    central: {fedlora.centralized: true}

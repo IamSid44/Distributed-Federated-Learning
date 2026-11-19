@@ -61,6 +61,9 @@ def load(prefix: str) -> tuple[pd.DataFrame, pd.DataFrame]:
                "peak_mem_gb": meta.get("peak_mem_gb", np.nan), "rougeL": meta.get("rougeL", np.nan)}
         if "agg_error" in com:
             row["agg_error_mean"] = com.agg_error.mean()
+        if "best_round" in meta:  # early stopping on the validation split: test numbers at that round
+            row.update(best_round=meta["best_round"], ppl_mean_es=meta["best_ppl_mean"],
+                       ppl_worst_es=meta["best_ppl_worst"], ppl_base=float(m.ppl_mean.dropna().iloc[0]))
         row.update({f"ppl_{c}": meta["final_eval"].get(f"ppl_{c}", np.nan) for c in CATEGORIES})
         rows.append(row)
     if not rows:
@@ -153,7 +156,8 @@ def sweep(prefix: str) -> None:
     table["n_seeds"] = summ.groupby(["split", "method"]).size().to_numpy()
     table.to_csv(FIGS / f"{prefix}_summary.csv", index=False)
     cols = ["split", "method", "n_seeds", "ppl_mean", "ppl_worst", "MB_up_per_round", "MB_down_per_round",
-            "GB_total", "wall_h"] + [c for c in ("agg_error_mean", "rougeL") if c in table]
+            "GB_total", "wall_h"] + [c for c in ("ppl_base", "best_round", "ppl_mean_es", "ppl_worst_es",
+                                                 "agg_error_mean", "rougeL") if c in table]
     print(table[cols].round(4).to_string(index=False))
     plot_ppl(cur, prefix)
     plot_domains(summ, prefix)

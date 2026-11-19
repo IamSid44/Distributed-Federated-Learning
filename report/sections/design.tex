@@ -1,0 +1,341 @@
+\section{System design}\label{sec:design}
+
+\subsection{System model}\label{sec:sysmodel}
+
+Table~\ref{tab:sysmodel} states what each component may do, what the system tolerates, and what
+is out of scope. Two execution modes run the \emph{same plugin objects}: \emph{emulation}
+(in-process, simulated clock, hundreds of virtual clients) and \emph{deployment} (separate OS
+processes over gRPC: 2 blob nodes, 3 Raft coordinator replicas and $N$ clients, on one machine or
+spread over SLURM or LAN nodes by per-node agents, Section~\ref{sec:impl-deploy}). E0
+(Section~\ref{sec:eval-e0}) shows that they produce bit-identical models.
+
+\begin{table}[htbp]
+\centering\small
+\caption{System model.}\label{tab:sysmodel}
+\begin{tabularx}{\linewidth}{@{}l Y Y Y@{}}
+\toprule
+& Assumption & What we tolerate & Out of scope \\
+\midrule
+Coordinator & 3 replicas, crash-stop with restart from disk & any minority crashed or partitioned & Byzantine coordinators \\
+Clients & crash, straggle, rejoin; a minority may be Byzantine & dropouts down to $K$ per round; 10--30\% attackers & Sybil attacks \\
+Network & asynchronous; messages delayed, lost, reordered; partitions & anything Raft tolerates & --- \\
+Blob store & 2 nodes, crash-stop with restart from disk & one node down; a degraded (1-of-2) write is re-replicated by anti-entropy when the node returns & losing the only copy's disk before that re-sync (the write quorum is 1) \\
+Server privacy & honest-but-curious server, semi-honest SecAgg & learns only group sums (SecAgg) & a lying server, side channels, collusion beyond threshold \\
+Clipping & done on the client & honest clients & a malicious client skipping it (Section~\ref{sec:limitations}) \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\subsection{Architecture: control plane and data plane}\label{sec:arch}
+
+Figure~\ref{fig:arch} shows the architecture. Model and update tensors go to a content-addressed,
+replicated blob store (SHA-256 keys, 1\,MB chunks, two replicas). The coordinator's Raft log carries
+only small commands that name blobs by hash: \code{OpenRound}, \code{KeysCommitted},
+\code{DeadlineExtended}, \code{UpdateAccepted}, \code{SurvivorsCommitted}, \code{Aggregated},
+\code{Committed}, \code{Aborted}, and \code{ChaosMark} (a failpoint that fired,
+Section~\ref{sec:impl-chaos}). In the 200-round integration run each replica's log held 3.1\,kB per
+round while a round moved 30\,MB of tensors through the blob store
+(Section~\ref{sec:eval-integration}); keeping tensors out of the log is what lets every replica keep
+its whole log without snapshots.
+
+The blob store's write quorum is effectively one: a write that reached only one of the two nodes is
+accepted, and when the other node restarts it re-replicates the blobs it is missing from its peer
+(anti-entropy). A blob whose only copy is lost before that re-sync is lost
+(Section~\ref{sec:limitations}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small,>=Stealth,
+  box/.style={draw,rounded corners=2pt,minimum width=2.3cm,minimum height=0.75cm,align=center},
+  lbl/.style={font=\scriptsize,align=center}]
+  % clients
+  \node[box] (c1) at (0,1.6) {client 1};
+  \node[box] (c2) at (0,0.6) {client 2};
+  \node (cd) at (0,-0.15) {$\vdots$};
+  \node[box] (cn) at (0,-1.0) {client $N$};
+  \node[draw,dashed,rounded corners,fit=(c1)(cn),inner sep=6pt,label={[lbl]above:clients (train, clip, mask)}] (C) {};
+  % control plane
+  \node[box,fill=blue!8] (L) at (9.0,1.6) {replica 1 (leader)};
+  \node[box] (F1) at (7.4,-0.2) {replica 2};
+  \node[box] (F2) at (10.6,-0.2) {replica 3};
+  \draw[<->] (L) -- node[lbl,left]{AppendEntries} (F1);
+  \draw[<->] (L) -- (F2);
+  \node[draw,rounded corners,fit=(L)(F1)(F2),inner sep=6pt,
+        label={[lbl,anchor=south west]north west:control plane: Raft log of round commands and blob hashes}] (CP) {};
+  % data plane
+  \node[box,fill=green!8] (B1) at (7.4,-3.4) {blob node A};
+  \node[box,fill=green!8] (B2) at (10.6,-3.4) {blob node B};
+  \draw[<->] (B1) -- (B2);
+  \node[draw,rounded corners,fit=(B1)(B2),inner sep=6pt,
+        label={[lbl]below:data plane: tensors keyed by SHA-256, 1\,MB chunks, two replicas}] (DP) {};
+  % flows
+  \draw[->,thick] (c1.east) -- node[lbl,below,pos=0.45]{Join, Heartbeat, SubmitUpdate(hash),\\SecAgg messages, all fenced} (L.west);
+  \draw[<->,thick,green!40!black] (cn.east) -- node[lbl,below,sloped]{put update, get model} (B1.west);
+  \draw[<->,thick,dashed,green!40!black] (CP.south) -- node[lbl,right]{get inputs,\\put aggregate} (DP.north);
+\end{tikzpicture}
+\caption{Architecture. Only metadata and hashes go through consensus; tensors go to the blob
+store, whose two nodes replicate each other and re-sync by anti-entropy. In deployment every arrow
+is a TCP connection that passes through the chaos proxy of its source node (Section~\ref{sec:impl-chaos}).}\label{fig:arch}
+\end{figure}
+
+\subsection{The round as a replicated state machine}\label{sec:lifecycle}
+
+A round's state is applied \emph{only from committed log entries}, so every replica, and every
+future leader, agrees on exactly which updates a round contains. \code{apply} is deterministic; an
+entry the state machine rejects (for example an \code{UpdateAccepted} for a closed round) stays in
+the log as a no-op, and the leader treats it as a definite rejection (\code{CommandRejected}), never
+as a success (fix B1, Section~\ref{sec:impl-audit}).
+
+Figure~\ref{fig:lifecycle} gives the one taxonomy of phases used in this report. The replicated
+phases are \code{KEYS}, \code{COLLECTING}, \code{SURVIVORS}, \code{AGGREGATED}, \code{COMMITTED}
+and \code{ABORTED}; \emph{open}, \emph{shares} and \emph{unmasking} are leader-driven steps between
+two log commands. A plain round goes $\textsc{open}\to\textsc{collecting}\to\textsc{aggregated}
+\to\textsc{committed}$; a SecAgg round adds key and share exchange before collecting and the
+survivor commit and unmasking after it. There are two abort paths: fewer than $K$ inputs, and a
+SecAgg group below its reconstruction threshold. The state machine refuses \code{Aggregated} for a
+SecAgg round until every group's survivor set is committed, so a faulty leader cannot close a masked
+round unmasked, and a non-finite (NaN or inf) update aborts the round instead of crash-looping the
+leader. Eight failpoints, two of them SecAgg-only, let the chaos engine kill the leader at an exact
+point of this lifecycle (Section~\ref{sec:eval-ft}).
+
+\begin{figure}[htbp]
+\centering
+\begin{tikzpicture}[font=\small,>=Stealth,scale=0.93,transform shape,
+  st/.style={draw,rounded corners=2pt,minimum height=0.8cm,inner xsep=5pt,align=center,fill=white},
+  rep/.style={st,fill=blue!8},
+  lbl/.style={font=\scriptsize,align=center}]
+  \node[st]  (O)  at (0,0)       {\fpm{1} open \fpm{2}};
+  \node[rep] (K)  at (2.9,0)     {KEYS \fpm{3}};
+  \node[st]  (S)  at (5.5,0)     {shares};
+  \node[rep] (C)  at (9.4,0)     {COLLECTING \fpm{4}\,\fpm{5}};
+  \node[rep] (SV) at (9.4,-1.6)  {SURVIVORS};
+  \node[st]  (U)  at (9.4,-3.2)  {unmasking \fpm{6}};
+  \node[rep] (A)  at (4.6,-3.2)  {AGGREGATED \fpm{7}};
+  \node[rep] (CM) at (-0.2,-3.2) {COMMITTED \fpm{8}};
+  \draw[<-] (O.west) -- ++(-1.6,0) node[lbl,above,pos=0.6]{OpenRound};
+  \draw[->] (O) -- node[lbl,above]{SecAgg} (K);
+  \draw[->] (K) -- node[lbl,above]{keys\\advertised} (S);
+  \draw[->] (S) -- node[lbl,above]{Keys-\\Committed} (C);
+  \draw[->] (O.north) to[bend left=14] node[lbl,above]{plain} (C.north);
+  \draw[->] ([xshift=-3mm]C.north east) to[out=70,in=0,looseness=2.5] node[lbl,right,pos=0.7]{UpdateAccepted,\\DeadlineExtended} ([yshift=1mm]C.east);
+  \draw[->] (C) -- node[lbl,right]{SurvivorsCommitted (per group)} (SV);
+  \draw[->] (SV) -- node[lbl,right]{unmask requests} (U);
+  \draw[->] (U) -- node[lbl,above]{Aggregated} (A);
+  \draw[->] (C.south west) -- node[lbl,above,sloped]{plain: Aggregated} (A.north);
+  \draw[->] (A) -- node[lbl,above]{Committed} (CM);
+\end{tikzpicture}
+\caption{Round lifecycle. Shaded boxes are replicated phases, entered only by applying a committed
+log command (edge labels); white boxes are leader-driven steps. Any phase can be left by
+\code{Aborted} (fewer than $K$ inputs, a SecAgg group below threshold, or a takeover during key
+exchange). Red markers are the eight leader failpoints of E5: \fpm{1}~\code{before\_open},
+\fpm{2}~\code{after\_open}, \fpm{3}~\code{keys}, \fpm{4}~\code{collecting},
+\fpm{5}~\code{after\_deadline}, \fpm{6}~\code{unmasking}, \fpm{7}~\code{after\_aggregated},
+\fpm{8}~\code{after\_committed}; \fpm{3} and \fpm{6} exist only in SecAgg rounds.}\label{fig:lifecycle}
+\end{figure}
+
+\paragraph{Round policy.} The leader opens round $t$ with a cohort $\Sel$, a minimum participation
+$K$ and a deadline $T$, either fixed or adaptive (derived from the observed arrival times of past
+rounds). A round closes early once every cohort member is in, or at its deadline. If fewer than $K$
+inputs have arrived by then, the deadline is extended once (\code{DeadlineExtended}); if there are
+still fewer than $K$, the round is aborted and reopened under a new round id. Updates that arrive
+after the close are rejected as late, so a straggler holds its round to the deadline and is then
+discarded. The adaptive-deadline history (arrival times and round open times) is logged and replayed
+by a new leader (fix B6).
+
+\subsection{Fencing, idempotency and failover}\label{sec:fencing}
+
+The messages that matter (\code{RoundStart}, \code{SubmitUpdate}, and the SecAgg messages including
+\code{Unmask}) carry a fence $(\mathrm{term},\mathrm{round\_id})$; \code{Join} and \code{Heartbeat}
+carry only the highest term seen. A client rejects messages from an older term; the coordinator
+rejects submissions fenced by an older term (\code{REJECTED\_STALE\_TERM}) or for a closed round
+(\code{REJECTED\_LATE}). A client keeps every submission of a round that has not committed and
+offers it again to a new leader, which answers \code{DUPLICATE} if the earlier acceptance survived
+in the log. It also keeps the newest fence it has seen for every round, so an update rejected as
+stale-term is resubmitted under the newer fence instead of being dropped (fix B2). Updates
+therefore count at most once (checker C2) and, after a failover, are not silently lost.
+
+A new leader serves clients and drives rounds only once its election no-op has committed and been
+applied (\code{wait\_ready}, fix B3), so it acts on everything earlier leaders committed. It resumes
+an open round from the log, and since aggregation is deterministic it recomputes the same aggregate
+(C3). It knows clients only once they re-join it, so it waits (at most twice the dead-client
+timeout) for the previous round's contributors before reopening. Clients use their heartbeat as a
+leader failure detector: after two missed or rejected heartbeats (\code{leader\_misses}) they cancel
+any open stream and re-join the current leader. The round driver is cancelled the moment Raft steps
+the leader down. These three liveness rules were all found by chaos runs
+(Section~\ref{sec:eval-ws0}).
+
+\subsection{Client pipeline and determinism}\label{sec:determinism}
+
+Each client applies a fixed pipeline: train $\to$ clip $\to$ weight $\to$ noise $\to$ quantize $\to$
+mask $\to$ upload. Weighting comes \emph{after} clipping (a deliberate change to the original plan):
+clipping bounds the raw delta, and a weight $\le 1$ can then only shrink a client's influence, which
+keeps the DP sensitivity at $C$.
+
+All randomness derives from one root seed via \code{derive\_seed(root, *keys)} (NumPy
+\code{SeedSequence}), keyed by client and round, never by arrival order or process. FedAvg sums
+fixed-point int64 encodings (24 fractional bits) in client-id order, so the aggregate does not
+depend on arrival order, machine, or which leader computed it. This is what makes C3 (recompute an
+aggregate bit for bit) and C10 (same config and seed, same model) checkable, and what lets exact
+unlearning reproduce a full retrain bit for bit (E12).
+
+\subsection{Raft}\label{sec:raft}
+
+We implement the Raft paper's Figure~2~\cite{ongaro2014} as a pure state machine (\code{tick},
+\code{receive}, \code{propose}) driven by an asyncio gRPC node, with a no-op on election, the
+current-term commit rule (Figure~8), conflict-term backtracking, the match index in the reply,
+fsynced persistent state (including the directory after a rename) and torn-tail repair. Two
+liveness additions came from our chaos runs. \textbf{CheckQuorum}: a leader that has not heard from
+a majority within an election timeout steps down. The \textbf{Section~6 rule} of the paper: a node
+ignores RequestVote while it knows a live leader, so a node rejoining after a partition cannot win
+votes against a healthy leader. It can still cost one election: its term grew while it was cut off,
+and its reply to the leader's next heartbeat carries that term, which makes the leader step down.
+Pre-vote~\cite{ongaro2014thesis} would prevent this; it is a liveness cost, never a safety one, and
+the integration run measures it (Section~\ref{sec:eval-integration}). Snapshots, membership changes
+and pre-vote are out of scope. The deployment uses a 1--2\,s election timeout.
+
+\subsection{Secure aggregation inside Raft}\label{sec:secagg}
+
+We implement the semi-honest variant of Bonawitz et~al.~\cite{bonawitz2017}: pairwise masks from
+X25519 key agreement expanded with ChaCha20, self-masks, Shamir shares over $\mathrm{GF}(2^{521}-1)$,
+and masks modulo $2^{32}$ over updates quantized with a scale chosen so that a group sum cannot
+wrap. It omits the active-adversary additions (signatures on key advertisements, the consistency
+check round), which matches the honest-but-curious server of Table~\ref{tab:sysmodel}.
+
+\paragraph{Weighting without seeing updates.} Because the server never sees an individual update,
+sample weighting is done by the client: it uploads $w\cdot\Delta$ with $w=n_k/65536\le 1$ and the
+weight as an extra coordinate, and the server divides the group sum by the summed weight.
+
+\paragraph{Consensus-backed unmasking.} The protocol's safety rests on one rule: for each client, the
+server may learn shares of its \emph{secret key} (if it dropped) or of its \emph{self-mask seed} (if
+it survived), \emph{never both}. Under failover this rule needs consensus, because two successive
+leaders could otherwise classify the same client differently. Each group's survivor set $S$ and
+dropout set $D$, which must partition the key holders $U_2$, are committed to the Raft log with
+\code{SurvivorsCommitted} \emph{before any unmask request} (checker C9); after that commit no input
+from the group is accepted, and unmask requests may name only these sets. Each client persists which
+share type it revealed for each peer and refuses the other type to any later leader (C7).
+\code{Unmask} requests are fenced by term like every other round message (fix B7). Key-exchange
+state is leader-volatile: key material exchanged with a dead leader cannot be trusted, so a
+takeover during the \code{KEYS} phase aborts the round and reopens it. This is by design; re-keying
+on takeover was not built.
+
+\paragraph{SecAgg+.} Following Bell et~al.~\cite{bell2020}, a group can replace the complete masking
+graph by a random Harary graph of degree $k=2\lceil\log_2 n\rceil$ (capped at $n-1$): a client
+exchanges keys, shares and pairwise masks only with its $k$ neighbours, and each secret is
+reconstructed from $t$ of the $k+1$ shares in that client's neighbourhood,
+$t=\max(2,\lceil t_{\mathrm{frac}}\cdot k\rceil+1)$. The log stores only the degree; the leader and
+every client recompute the graph from (seed, round, group, sorted members), and a client refuses to
+proceed if the neighbours the leader names differ (\code{check\_graph}). Before sending any unmask
+request the leader checks that the committed survivor set can rebuild every needed secret (the
+neighbourhood of each survivor, itself included, and the neighbours of each dropped client contain
+at least $t$ survivors); a group that fails the check aborts without asking for any shares.
+
+\subsection{Privacy and robustness together}\label{sec:groups}
+
+Robust aggregation needs to see individual updates; secure aggregation hides them. We compose them
+with a group size $g$: the cohort is split into groups of $g$, SecAgg runs within each group, and the
+robust rule runs across the group means. $g=1$ is no privacy; larger $g$ hides each client in a
+larger crowd. A group is poisoned if it holds at least one attacker, so with attacker fraction $f$
+the expected fraction of poisoned groups is
+\begin{equation}\label{eq:poison}
+  f_{\mathrm{group}} = 1-(1-f)^g ,
+\end{equation}
+which grows quickly with $g$ (Table~\ref{tab:poison}). The robust rule therefore faces a much
+larger effective attacker fraction than $f$, and also fewer inputs: Krum's guarantee needs
+$n_{\mathrm{groups}}>2f'+2$ with $f'$ the number of poisoned groups. With SecAgg on, the configuration
+validator requires at least two groups for a robust rule, and every round logs \code{groups},
+\code{poisoned\_groups} and \code{krum\_guarantee}. E6 (Section~\ref{sec:eval-e6}) measures this
+trade-off.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Fraction of poisoned groups $1-(1-f)^g$ (Eq.~\ref{eq:poison}).}\label{tab:poison}
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+attacker fraction $f$ & $g=1$ & $g=2$ & $g=5$ & $g=10$ \\
+\midrule
+0.1 & 0.10 & 0.19 & 0.41 & 0.65 \\
+0.2 & 0.20 & 0.36 & 0.67 & 0.89 \\
+0.3 & 0.30 & 0.51 & 0.83 & 0.97 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Differential privacy}\label{sec:dp}
+
+Client-level DP-FedAvg follows the pipeline of Section~\ref{sec:determinism}: clip to norm $C$,
+weight, add noise, quantize, mask. With \emph{central} noise the server adds $\mathcal{N}(0,\sigma^2
+C^2)$ to the aggregate. Under SecAgg the server cannot, so with \emph{distributed} noise each client
+adds $\mathcal{N}(0,\sigma^2C^2/K)$: if $K$ clients survive, their shares sum to the central noise.
+Sizing for $K$ keeps $\varepsilon$ intact under dropouts, but when $m>K$ clients survive the
+realized noise variance is $m/K$ times the central one. In our experiments $K=0.7\times$ cohort, so
+with no dropouts the noise is $\sqrt{\text{cohort}/K}\approx1.2\times$ the central noise ($1.43\times$
+the variance) for the same $\varepsilon$. The accountant is the Opacus RDP accountant, reporting
+$\varepsilon$ at $\delta=10^{-5}$.
+
+\subsection{Extensions}\label{sec:design-ext}
+
+\paragraph{FedBuff.} In emulation FedBuff is like-for-like with the synchronous federation (the same
+aggregator with sample weights, fault model, DP transforms and metrics). In deployment every live
+client trains continuously on the newest model, a round closes as soon as its buffer is full, and
+later arrivals are told to resubmit to the next round, so the log never holds an input the aggregate
+missed (C3). The staleness discount $1/\sqrt{1+\tau}$ is applied by the leader from each update's
+logged \code{base\_round}, so every replica recomputes the same discounted aggregate and a client
+cannot skip its discount. The discount must scale the \emph{update}, not its aggregation weight
+(Section~\ref{sec:eval-e11}). FedBuff is plain mode only: SecAgg needs a synchronous cohort, which
+the configuration validator enforces.
+
+\paragraph{Unlearning.} Exact unlearning rolls back to the checkpoint before the forgotten client's
+first round and re-executes the remaining rounds without it; because all randomness is keyed by
+(seed, client, round), this reproduces a full retrain bit for bit. FedEraser~\cite{liu2021federaser}
+is the approximate alternative, replaying stored updates every $\Delta t$ rounds.
+
+\paragraph{Compression.} One compressor module serves the FL uplink and CHOCO-gossip: top-$k$ and
+rand-$k$ sparsification, QSGD, 8-bit and scaled sign, each optionally with error feedback. It counts
+bytes honestly (top-$k$ sends a $d$-bit mask when that is smaller than int32 indices; QSGD sends one
+norm per 512-coordinate bucket and uses $s=2^{\mathrm{bits}}-1$ levels) and compresses after the DP
+transforms. Compressors are plain mode only: top-$k$ and QSGD break the dense fixed-point vectors
+SecAgg masks, and the validator rejects the combination.
+
+\paragraph{Federated LoRA.} Four aggregation rules are compared. \emph{Naive} LoRA averages $A$ and
+$B$ separately; since $\mathrm{avg}(B)\,\mathrm{avg}(A)\neq\mathrm{avg}(BA)$, aggregation is inexact,
+and the run logs the error $\lVert\sum w BA-(\sum wB)(\sum wA)\rVert/\lVert\sum wBA\rVert$.
+\emph{FFA-LoRA}~\cite{sun2024ffalora} freezes $A$ at a seed-derived initialization shared by all
+clients and trains only $B$, so averaging is exact and only half the bytes are sent.
+\emph{FLoRA}~\cite{wang2024flora} stacks the clients' adapters, which equals summing $B_kA_k$
+exactly, and merges the result into the base weights; the stacked rank grows with the number of
+clients, and clients may use different ranks. \emph{Full fine-tuning} is the byte reference.
+
+\paragraph{Gossip.} With no coordinator at all, D-PSGD and AD-PSGD run over ring, torus,
+random-regular, exponential and complete topologies with Metropolis weights, and SWIM provides
+membership and failure detection; dead neighbours are either kept (mixing their stale model) or
+dropped after a timeout.
+
+\subsection{Invariant checkers}\label{sec:checkers}
+
+Ten post-run checkers (Table~\ref{tab:checkers}) run after every deployed run. They trust only the
+longest log prefix that a majority of replicas agree on. C8 is enforced exactly by the SecAgg test
+oracle rather than per run. Live, incremental versions of C1, C2, C4--C7 and C9 (\code{L-C1} \dots{}
+\code{L-C9}) plus four liveness monitors (longest leaderless interval, longest gap between commits,
+abort rate, recovery time after each chaos fault) run in the collector and on the dashboard during a
+run.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Invariant checkers.}\label{tab:checkers}
+\begin{tabularx}{\linewidth}{@{}l Y Y@{}}
+\toprule
+& Invariant & How it is checked \\
+\midrule
+C1 & at most one leader per term & coordinator events from all replicas \\
+C2 & an update counts only in its round, at most once & replayed log and submission audit \\
+C3 & applied delta = aggregate of the logged inputs & recompute from blobs, compare bit for bit \\
+C4 & replicas that applied round $r$ agree on its model hash & per-replica logs \\
+C5 & late or stale-term uploads are never accepted & audit against logged deadlines and terms \\
+C6 & a round commits only with $\ge K$ inputs & replayed log \\
+C7 & no client reveals both SecAgg share types for one peer & client reveal logs, across leaders \\
+C8 & masked sum = plain sum & enforced exactly by the SecAgg test oracle \\
+C9 & unmasking only after survivor sets are committed & event times against log indices \\
+C10 & same config and seed $\Rightarrow$ same final model & across runs \\
+\bottomrule
+\end{tabularx}
+\end{table}

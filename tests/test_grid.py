@@ -97,3 +97,53 @@ def test_claim_cli_skips_runs_held_elsewhere(tmp_path, monkeypatch, capsys):
     assert len(ran) == 1 and "name=toy_b" in ran[0]
     assert "claimed elsewhere" in capsys.readouterr().out
     assert held.exists() and not grid.claim_path("toy_b", 0).exists()  # ours released, theirs untouched
+
+
+def test_gpu_memory_gate_and_cache_release_are_safe_without_a_gpu(monkeypatch):
+    import torch
+
+    from dfl import grid
+
+    assert grid.wait_for_gpu_memory(0) == 0.0  # disabled
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert grid.wait_for_gpu_memory(50.0) == 0.0  # nothing to wait for on CPU
+    grid.release_gpu_cache()  # must not raise
+
+
+def test_gpu_memory_gate_waits_until_enough_is_free(monkeypatch):
+    import torch
+
+    from dfl import grid
+
+    free = iter([2e9, 5e9, 20e9])
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (next(free), 96e9))
+    monkeypatch.setattr(grid.time, "sleep", lambda s: None)
+    grid.wait_for_gpu_memory(16.0, poll_s=0.0)
+    assert next(free, None) is None  # polled three times, stopped at 20 GB free
+
+
+def test_gpu_gate_yields_to_a_fresh_reservation_file(monkeypatch, tmp_path):
+    import os
+
+    import torch
+
+    from dfl import grid
+
+    reserve = tmp_path / "reserve_gpu0"
+    reserve.touch()
+    polls = []
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "mem_get_info", lambda: (90e9, 96e9))  # plenty free, but reserved
+
+    def sleep(_):
+        polls.append(1)
+        if len(polls) == 3:
+            reserve.unlink()  # the lane has loaded its model
+    monkeypatch.setattr(grid.time, "sleep", sleep)
+    grid.wait_for_gpu_memory(16.0, poll_s=0.0, yield_file=str(reserve))
+    assert len(polls) == 3
+    reserve.touch()
+    old = reserve.stat().st_mtime - grid.RESERVE_TTL_S - 1
+    os.utime(reserve, (old, old))  # a crashed lane's stale reservation does not block the grids
+    assert not grid._reserved(str(reserve))

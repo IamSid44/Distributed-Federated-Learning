@@ -12,6 +12,7 @@ keys above them belong to the Dolly emulation sweep (dfl.fedlora.run).
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import math
@@ -109,6 +110,12 @@ class LoRASpec(Trainer):
         return {"loss": float("nan"), "accuracy": float("nan")}
 
 
+def _picklable(ctx: RoundContext) -> RoundContext:
+    """ctx without callables in `extra` (the client's should_stop closure): the child process cannot
+    receive them, and cannot watch the parent's abort state anyway, so the round runs to completion."""
+    return dataclasses.replace(ctx, extra={k: v for k, v in ctx.extra.items() if not callable(v)})
+
+
 def _train_in_child(cfg: dict, seed: int, device: str, model_state, shard, ctx):
     """Runs in a fresh process: load the base model, train once, return the delta."""
     from dfl.common.seeds import set_global_determinism
@@ -145,7 +152,7 @@ class _OffloadedLoRATrainer:
             self.lock_wait_s = time.monotonic() - t0
             with ProcessPoolExecutor(max_workers=1, mp_context=mp.get_context("spawn")) as pool:
                 return pool.submit(_train_in_child, self.cfg, self.seed, self.device, model_state.cpu(),
-                                   shard, ctx).result()
+                                   shard, _picklable(ctx)).result()
 
     def init_model(self, seed):
         raise NotImplementedError("clients receive the model from the coordinator")

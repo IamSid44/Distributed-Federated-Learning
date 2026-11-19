@@ -1,0 +1,18 @@
+# Pilot (CIFAR-10): pick the client learning rate before the CIFAR grids (E1-E4, E6, E8) are run.
+# 3 learning rates x 2 splits, 100 rounds, one seed. Pick the lr with the best final accuracy on dir0.5
+# that is also stable on iid, and set train.lr in experiments/cifar_base.yaml to it.
+#   python -m dfl.grid experiments/pilot/cifar_lr.yaml
+base: ../cifar_base.yaml
+name: pilot_cifar_lr
+seeds: [0]
+fixed:
+  rounds: 100
+  eval.every: 5
+axes:
+  split:
+    iid: {split.kind: iid}
+    dir0.5: {split.kind: dirichlet, split.alpha: 0.5}
+  lr:
+    lr0.02: {train.lr: 0.02}
+    lr0.05: {train.lr: 0.05}
+    lr0.1: {train.lr: 0.1}

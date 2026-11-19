@@ -1,0 +1,87 @@
+\section{Introduction}\label{sec:intro}
+
+Federated learning moves training to the data: clients train locally and send only model updates
+to a server that averages them~\cite{mcmahan2017}. That one sentence hides four distributed-systems
+problems, and this project is built around them.
+\begin{enumerate}
+  \item \textbf{The server is a single point of failure.} If the coordinator dies mid-round, which
+    updates counted, and can a successor finish the round without counting anything twice? This
+    is partial failure and state machine replication.
+  \item \textbf{The server is a privacy risk.} An individual update can be inverted back into the
+    training images~\cite{zhu2019dlg,geiping2020}. Secure aggregation~\cite{bonawitz2017} hides
+    individual updates, but its unmasking step is itself a dropout-tolerant multi-party protocol
+    that must survive a coordinator crash.
+  \item \textbf{Clients can lie.} A few malicious clients can plant a backdoor in the global
+    model~\cite{bagdasaryan2020}. This is Byzantine fault tolerance, on the data rather than on the
+    protocol.
+  \item \textbf{Clients are slow, flaky and non-identical.} Stragglers, crashes and skewed data
+    decide how long a round takes and what the model converges to.
+\end{enumerate}
+
+\paragraph{Thesis.} Each of these is a guarantee we can state precisely, implement with a classic
+distributed-systems mechanism (consensus, fencing, idempotency, threshold cryptography,
+Byzantine-robust aggregation, deadlines), check automatically on every run, and break on purpose.
+Every claim in this report comes with the checker that verifies it and the experiment that finds
+where it stops holding.
+
+Everything is our own implementation; no federated learning framework is used. Libraries supply
+primitives only: PyTorch for training, gRPC for transport, the \code{cryptography} package for
+X25519, AES-GCM and ChaCha20, Opacus for the R\'enyi DP accountant~\cite{yousefpour2021opacus}, and
+Hugging Face for the base language model and text corpora.
+
+\subsection{Goals and contributions}
+
+The October 2026 proposal set seven goals. All seven were delivered (Appendix~\ref{app:proposal}
+maps each to the section that reports it):
+\begin{description}[leftmargin=2.2em,style=sameline,font=\normalfont\bfseries]
+  \item[G1] specification-complete FedAvg: deadlines, minimum participation $K$, non-IID splits,
+    FedProx, a centralized baseline and byte accounting;
+  \item[G2] a fault-tolerant control plane: Raft-replicated rounds, fencing and idempotent
+    submissions;
+  \item[G3] secure aggregation that survives dropouts and coordinator failover;
+  \item[G4] Byzantine robustness, including under secure aggregation;
+  \item[G5] quantified privacy: differential privacy and measured attacks;
+  \item[G6] extensions: federated LoRA, asynchronous aggregation, unlearning, compression and
+    gossip;
+  \item[G7] verifiable claims: invariant checkers on every run and every fault injected from a
+    seeded scenario.
+\end{description}
+
+\noindent Concretely, the contributions are:
+\begin{enumerate}[(i)]
+  \item FedAvg with deadlines (fixed or adaptive, one extension), minimum participation $K$, early
+    close and FedProx~\cite{li2020fedprox}, run either in emulation or as separate processes over
+    gRPC, with bit-identical results in both modes (E0);
+  \item a Raft-replicated round log~\cite{ongaro2014} that holds only metadata and blob hashes,
+    with fencing by $(\mathrm{term},\mathrm{round\_id})$, idempotent and re-offered submissions,
+    and fixed-point aggregation that every replica can recompute bit for bit;
+  \item semi-honest Bonawitz secure aggregation~\cite{bonawitz2017} and SecAgg+~\cite{bell2020}
+    whose survivor sets are committed through Raft before any unmask request;
+  \item robust aggregation (median, trimmed mean, Krum, Multi-Krum, norm clipping, FLTrust) over
+    secure-aggregation group sums, and the measured privacy/robustness trade-off of the group size;
+  \item client-level DP-FedAvg~\cite{mcmahan2018dp} with central and distributed noise and an RDP
+    accountant, plus gradient-inversion and membership-inference attacks;
+  \item extensions: federated LoRA (naive, FFA-LoRA, FLoRA, full; emulated and deployed), FedBuff
+    (emulated and deployed), exact and approximate unlearning, update compression with error
+    feedback, and decentralized gossip learning with SWIM membership;
+  \item ten invariant checkers (C1--C10), live versions of most of them, a Raft torture simulator,
+    and a userspace chaos engine that runs on a cluster without root access.
+\end{enumerate}
+
+\subsection{Scope and non-goals}
+The server is honest but curious; up to 30\% of the clients may be Byzantine. The secure
+aggregation is the semi-honest protocol: no signatures on key advertisements and no consistency
+check round. Malicious servers, Sybil clients, side channels and collusion beyond the Shamir
+threshold are out of scope, as are Raft snapshots, membership changes and pre-vote.
+Section~\ref{sec:sysmodel} states the full system model.
+
+\subsection{Report structure}
+Section~\ref{sec:background} reviews the algorithms we build on. Section~\ref{sec:design} presents
+the system model and the design: the control/data-plane split, the round state machine, fencing,
+determinism, secure aggregation inside Raft, and the privacy/robustness interplay.
+Section~\ref{sec:implementation} describes the codebase, the SLURM and GPU deployment, the chaos
+engine and the checkers. Section~\ref{sec:evaluation} reports experiments E0--E14, with the
+fault-tolerance results (including a systems view of a 200-round integration run) in
+Section~\ref{sec:eval-ft}. Section~\ref{sec:discussion} discusses lessons, limitations and threats
+to validity, and Section~\ref{sec:conclusion} concludes. The appendices give the command behind
+every figure, the live demo, and the proposal against what was delivered.

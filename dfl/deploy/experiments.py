@@ -19,6 +19,7 @@ Each run goes through dfl.deploy.local, i.e. plan -> node agent -> chaos proxies
 from __future__ import annotations
 
 import argparse
+import os
 import re
 import subprocess
 import sys
@@ -44,7 +45,11 @@ def finished(name: str) -> Path | None:
     return None
 
 
-def deploy(config: str, overrides: list[str], replicas: int = 3, timeout: int = 900) -> Path | None:
+def deploy(config: str, overrides: list[str], replicas: int = 3, timeout: int = 900,
+           prune: bool | None = None) -> Path | None:
+    """One deployed run plus the post-run checkers. prune (default: DFL_PRUNE_BLOBS=1 in the environment)
+    then deletes every blob but the final model once the checks passed (dfl.deploy.prune), so long sweeps
+    fit a small disk quota."""
     cmd = [sys.executable, "-u", "-m", "dfl.deploy.local", "--config", config, "--replicas", str(replicas),
            "--restart-after", "2", "--timeout", str(timeout), *overrides]
     out = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
@@ -54,6 +59,12 @@ def deploy(config: str, overrides: list[str], replicas: int = 3, timeout: int = 
         return None
     run_dir = Path(m.group(1).strip())
     subprocess.run([sys.executable, "-m", "dfl.checkers.post", str(run_dir)], capture_output=True, cwd=ROOT)
+    if prune is None:
+        prune = os.environ.get("DFL_PRUNE_BLOBS") == "1"
+    if prune:
+        from dfl.deploy.prune import prune as prune_run
+
+        print(f"  prune: {prune_run(run_dir)}", flush=True)
     return run_dir
 
 
@@ -74,13 +85,19 @@ def e5(trials: int, modes: list[str]) -> None:
 
 def e0(seeds: list[int]) -> None:
     config = str(ROOT / "experiments" / "e0" / "base.yaml")
+    # Bit-identity needs the same intra-op thread count on both sides (conv reductions are split across
+    # threads): pin it for the emulation subprocess and, through the environment, the deployed clients.
+    from dfl.common.cpus import client_threads
+    from dfl.config import load_config
+
+    os.environ.setdefault("OMP_NUM_THREADS", str(client_threads(int(load_config(config, [])["clients"]["n"]))))
     for seed in seeds:
         name = f"e0_s{seed}"
         if not finished(f"{name}_emulation"):
             subprocess.run([sys.executable, "-u", "-m", "dfl.emulation.run", "--config", config, "--quiet",
                             f"name={name}_emulation", f"seed={seed}"], cwd=ROOT, check=False)
         if not finished(name):
-            run_dir = deploy(config, [f"name={name}", f"seed={seed}"])
+            run_dir = deploy(config, [f"name={name}", f"seed={seed}"])  # pruning keeps the final model e0 reads
             print(f"E0 seed {seed} deployment: {run_dir.name if run_dir else 'FAILED'}", flush=True)
 
 

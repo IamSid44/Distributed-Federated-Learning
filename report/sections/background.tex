@@ -1,0 +1,83 @@
+\section{Background and related work}\label{sec:background}
+
+\subsection{Federated averaging}
+In round $t$ the server selects a cohort $\Sel$ of clients, sends them the global model $w_t$, and
+each client $k$ runs $E$ local epochs of SGD with batch size $B$ on its $n_k$ samples. FedAvg
+\cite{mcmahan2017} then averages the returned models, weighted by sample count. In a system with
+deadlines and dropouts the average must be taken over the \emph{accepted} set $\Acc\subseteq\Sel$,
+the updates that actually arrived in time and were committed, not over the selected set:
+\begin{equation}\label{eq:fedavg}
+  w_{t+1}=\sum_{k\in\Acc}\frac{n_k}{N_t}\,w^k_{t+1},\qquad N_t=\sum_{k\in\Acc}n_k .
+\end{equation}
+Deciding $\Acc$ consistently across coordinator failures is exactly what the replicated log of
+Section~\ref{sec:design} is for. When client data is non-IID, local models drift towards their own
+optima (\emph{client drift}). Label skew is usually simulated by drawing each client's class
+proportions from a Dirichlet distribution with concentration $\alpha$~\cite{hsu2019}; smaller
+$\alpha$ means stronger skew. FedProx~\cite{li2020fedprox} adds a proximal term
+$\frac{\mu}{2}\lVert w-w_t\rVert^2$ to the local objective to limit drift.
+
+\subsection{Consensus and replication}
+State machine replication makes a deterministic service fault tolerant by applying the same
+sequence of commands on every replica; consensus decides that sequence. Raft~\cite{ongaro2014}
+elects a leader per term, which appends commands to its log and replicates them with
+AppendEntries; an entry is committed once a majority stores it, and only entries of the leader's
+current term are committed by counting replicas (the ``Figure~8'' rule). Raft guarantees election
+safety (at most one leader per term), log matching, leader completeness and state-machine safety.
+It tolerates any minority of crashed or partitioned replicas, but its liveness depends on timeouts;
+extensions such as CheckQuorum and pre-vote~\cite{ongaro2014thesis} keep a partitioned or
+recovering node from disrupting a healthy leader. Separating a small, strongly consistent control
+plane from a bulk data plane follows the design of GFS~\cite{ghemawat2003gfs}, whose master holds
+metadata while chunkservers hold data.
+
+\subsection{Secure aggregation}
+Secure aggregation lets the server learn only the sum of the clients' inputs~\cite{bonawitz2017}.
+Each pair of clients agrees on a key (Diffie--Hellman) and expands it into a pairwise mask that one
+adds and the other subtracts, so the masks cancel in the sum. To tolerate dropouts, every client
+Shamir-shares~\cite{shamir1979} its key-agreement secret among the others: if it drops, the
+survivors reveal enough shares to remove its pairwise masks. A self-mask, also Shamir-shared,
+protects a client whose update arrives late after its key was reconstructed (\emph{double
+masking}). The server must never obtain both share types of one client. The protocol proceeds in
+four rounds with shrinking client sets $U_1\supseteq U_2\supseteq U_3$ (advertise keys, share keys,
+masked input, unmask). With $n$ clients its per-client cost grows linearly in $n$ and the server
+cost quadratically. SecAgg+~\cite{bell2020} replaces the complete graph by a sparse random graph of
+logarithmic degree, which makes the per-client cost polylogarithmic at the price of weaker dropout
+tolerance.
+
+\subsection{Byzantine-robust aggregation}
+Robust aggregation rules replace the mean with a statistic that a minority of corrupted inputs
+cannot move far: the coordinate-wise median and trimmed mean~\cite{yin2018}; Krum, which picks the
+update closest to its $n-f-2$ nearest neighbours, and Multi-Krum, which averages the best
+few~\cite{blanchard2017,multikrum}, under the condition $n>2f+2$; norm clipping; and
+FLTrust~\cite{cao2021fltrust}, which scores each update by its cosine similarity to an update
+computed on a small clean root dataset held by the server. The attacks we evaluate are label
+flipping, sign flipping, backdoors with model replacement~\cite{bagdasaryan2020}, and ALIE (``a
+little is enough''~\cite{baruch2019alie}), which shifts every coordinate by a small multiple of the
+benign standard deviation so as to sit inside the region robust rules accept.
+
+\subsection{Differential privacy and privacy attacks}
+Client-level DP-FedAvg~\cite{mcmahan2018dp} clips each client's update to norm $C$ and adds
+Gaussian noise of standard deviation $\sigma C$ to the sum; the privacy loss over many rounds of
+subsampled Gaussian mechanisms is tracked with R\'enyi DP~\cite{mironov2017}, here with the Opacus
+accountant~\cite{yousefpour2021opacus}, and reported as $(\varepsilon,\delta)$. Under secure
+aggregation no party may add the noise centrally, so each client adds a share of it
+(\emph{distributed} DP). Membership inference asks whether a sample was in the training set, either
+by thresholding its loss~\cite{yeom2018} or with shadow models~\cite{shokri2017}. Gradient inversion
+reconstructs training inputs from an update by optimizing dummy inputs whose gradient matches
+it~\cite{zhu2019dlg,geiping2020}.
+
+\subsection{Extensions}
+FedBuff~\cite{nguyen2022fedbuff} aggregates asynchronously: the server applies a buffer of $M$
+updates as soon as it is full, discounting stale updates. FedEraser~\cite{liu2021federaser} removes
+a client's contribution by replaying stored updates with calibrated directions instead of
+retraining. Decentralized learning drops the server: D-PSGD~\cite{lian2017dpsgd} averages each node's
+model with its neighbours' after every local step, AD-PSGD~\cite{lian2018adpsgd} does so
+asynchronously, and the spectral gap of the mixing matrix governs how fast the nodes reach
+consensus; SWIM~\cite{das2002swim} provides scalable membership and failure detection by random
+probing with indirect pings and suspicion. Update compression uses quantization
+(QSGD~\cite{alistarh2017qsgd}) or sparsification such as top-$k$, where error
+feedback~\cite{stich2018} keeps the discarded residual for the next round; CHOCO-gossip
+\cite{koloskova2019choco} applies compression to decentralized averaging. Finally,
+LoRA~\cite{hu2022lora} fine-tunes a large model by learning a low-rank update $BA$ per weight
+matrix. Federating it is not straightforward because the average of products is not the product of
+averages; FFA-LoRA~\cite{sun2024ffalora} freezes $A$ to make averaging exact, and
+FLoRA~\cite{wang2024flora} stacks the clients' adapters.

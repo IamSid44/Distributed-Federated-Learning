@@ -102,6 +102,13 @@ def stop_agents(plan: dict, agents: list[subprocess.Popen], grace: float = 30.0)
                 p.wait(timeout=5)
 
 
+
+def proc_dir_name(stamp: str) -> str:
+    """runs/_procs/<name> for one launch. runs/ is often on a shared filesystem (a SLURM home), and two
+    launches in the same second (two jobs starting together) must not share a directory: host and pid
+    make it unique."""
+    return f"{stamp}-{socket.gethostname().split('.')[0]}-{os.getpid()}"
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", required=True)
@@ -120,7 +127,8 @@ def main(argv: list[str] | None = None) -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     hosts = [f"127.0.0.{i + 1}" for i in range(max(1, a.hosts))]
     plan = build(a.config, hosts, a.overrides, replicas=a.replicas, base=free_block(),
-                 local_root=str(RUNS_ROOT / "_procs" / stamp), scenario=scenario, restart_after=a.restart_after,
+                 local_root=str(RUNS_ROOT / "_procs" / proc_dir_name(stamp)), scenario=scenario,
+                 restart_after=a.restart_after,
                  stamp=stamp)
     meta = plan["meta"]
     node = Path(plan["local_root"])

@@ -116,9 +116,10 @@ def tokenize(records: list[dict[str, str]], tok: Any, max_len: int) -> Tokenized
 
 
 def holdout(data: Tokenized, per_category: int, seed: int, max_train: int | None = None,
-            ) -> tuple[Tokenized, Tokenized]:
-    """(train, eval): `per_category` random examples of each category go to eval."""
-    g = rng(seed, "fedlora_holdout")
+            key: str = "fedlora_holdout") -> tuple[Tokenized, Tokenized]:
+    """(train, eval): `per_category` random examples of each category go to eval (`key` names the draw,
+    so a validation split can be carved from the training part with a different key)."""
+    g = rng(seed, key)
     ev = []
     for c in range(len(CATEGORIES)):
         ix = np.flatnonzero(data.cat == c)

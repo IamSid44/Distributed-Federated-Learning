@@ -1,0 +1,94 @@
+% Final report. Build from this directory:
+%   pdflatex main && bibtex main && pdflatex main && pdflatex main
+% The source of truth for every number is report/REPORT.md.
+\documentclass[11pt,a4paper]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage[margin=2.2cm]{geometry}
+\usepackage{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{xcolor}
+\usepackage[font=small,labelfont=bf]{caption}
+\usepackage[shortlabels]{enumitem}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,calc,shapes.geometric}
+\usepackage{xurl}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+
+% Figures live in ../figures (produced by analysis/*.py).
+\graphicspath{{../figures/}}
+
+\setlist{itemsep=2pt,topsep=4pt}
+\lstset{basicstyle=\ttfamily\footnotesize,columns=fullflexible,frame=single,
+        framerule=0.4pt,rulecolor=\color{black!30},xleftmargin=0.5em,xrightmargin=0.5em}
+\newcolumntype{Y}{>{\raggedright\arraybackslash}X}
+
+% \TODO marks text that still has to be written or checked.
+\newcommand{\TODO}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
+\newcommand{\Acc}{\mathcal{A}_t}  % accepted set
+\newcommand{\Sel}{\mathcal{S}_t}  % selected cohort
+\newcommand{\code}[1]{\texttt{#1}}
+\newcommand{\fpm}[1]{{\setlength{\fboxsep}{1pt}\colorbox{red!75!black}{\textcolor{white}{\tiny\bfseries #1}}}}
+\setlength{\emergencystretch}{2em}
+% let pages carry more floats and fewer half-empty float pages
+\renewcommand{\topfraction}{0.9}
+\renewcommand{\bottomfraction}{0.8}
+\renewcommand{\textfraction}{0.07}
+\renewcommand{\floatpagefraction}{0.8}
+\setcounter{topnumber}{3}
+\setcounter{bottomnumber}{2}
+\setcounter{totalnumber}{5}
+\setlength{\textfloatsep}{12pt plus 2pt minus 4pt}
+\setlength{\floatsep}{10pt plus 2pt minus 2pt}
+
+\title{Distributed Federated Learning with a Replicated Coordinator,\\
+Secure Aggregation and Byzantine Robustness}
+\author{Siddarth Gottumukkula (2023102040) \and Shlok Sand (2023111017)}
+\date{Distributed Systems Course Project, Topic 26 \\ Final report, December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Federated learning trains a model on data that never leaves its clients, but the coordinator
+that drives it is a single point of failure, a privacy risk, and a target for lying clients. We
+treat each of these as a distributed-systems guarantee and build a federated learning system from
+scratch around them: a three-replica Raft coordinator whose log holds only round metadata and
+hashes, a content-addressed blob store for tensors, fencing and idempotent submissions, the
+semi-honest secure aggregation of Bonawitz et~al.\ and its SecAgg+ variant with the survivor set
+committed through Raft before any unmasking, Byzantine-robust aggregation over secure-aggregation
+group sums, and DP-FedAvg with an RDP accountant. Ten invariant checkers run after every deployed
+run, and a userspace chaos engine injects every fault from a seeded scenario. Emulation and a
+multi-process deployment produce bit-identical models; killing the leader in each of eight phases
+gives zero duplicate updates in 80 of 80 runs and the no-fault model in every plain-mode run; a
+200-round CIFAR-10 run with SecAgg+ under mixed chaos keeps every checker green. Grouping for
+privacy poisons a fraction $1-(1-f)^g$ of the groups, and the measured robustness follows it. We
+state where each mechanism stops holding: semi-honest servers only, no Raft pre-vote or snapshots,
+and cross-run reproducibility only under identical round membership.
+\end{abstract}
+
+{\small\setcounter{tocdepth}{1}\tableofcontents}
+\bigskip
+
+\input{sections/intro}
+\input{sections/background}
+\input{sections/design}
+\input{sections/implementation}
+\input{sections/evaluation}
+\input{sections/discussion}
+\input{sections/conclusion}
+
+{\small
+\bibliographystyle{plain}
+\bibliography{refs}}
+
+\appendix
+\input{sections/appendix}
+
+\end{document}

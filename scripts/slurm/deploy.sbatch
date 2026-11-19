@@ -29,8 +29,8 @@
 #SBATCH --job-name=dfl-deploy
 #SBATCH --nodes=7                 # >= 5 gives every coordinator and blob node its own machine
 #SBATCH --ntasks-per-node=1       # one agent per node
-#SBATCH --cpus-per-task=16        # whole node for the agent's processes (adjust to the cluster)
-#SBATCH --exclusive
+#SBATCH --cpus-per-task=8         # the agent's processes on this node (raise for large client counts)
+#SBATCH --mem=16G                 # shared nodes: no --exclusive (add it on the command line if needed)
 #SBATCH --time=04:00:00
 #SBATCH --output=runs/_slurm/deploy-%j.out
 
@@ -85,5 +85,6 @@ set +e
 "$PY" -m dfl.checkers.post "$RUN_DIR" --skew-ms "$SKEW_MS"
 CHECKS=$?
 set -e
+if [ "${PRUNE_BLOBS:-0}" = "1" ]; then "$PY" -m dfl.deploy.prune "$RUN_DIR" || true; fi   # keep the final model only
 echo "drive exit $DRIVE, checkers exit $CHECKS, run dir $RUN_DIR"
 exit $(( DRIVE != 0 || CHECKS != 0 ))

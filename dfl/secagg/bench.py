@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import time
 
 import numpy as np
@@ -171,7 +172,8 @@ def main(argv: list[str] | None = None) -> None:
     a = ap.parse_args(argv)
     schemes = (["classic"] if a.classic or not a.plus else []) + (["plus"] if a.plus else []) \
         + (["plain"] if a.plain else [])
-    out_dir = RUNS_ROOT / f"{time.strftime('%Y%m%d-%H%M%S')}_e7_secagg_bench"
+    # n and pid in the name: array tasks (one n each) often start in the same second on a shared filesystem
+    out_dir = RUNS_ROOT / f"{time.strftime('%Y%m%d-%H%M%S')}-n{a.n[0]}-{os.getpid()}_e7_secagg_bench"
     out_dir.mkdir(parents=True)
     rows = []
     for n in a.n:
