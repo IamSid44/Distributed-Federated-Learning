@@ -29,18 +29,15 @@
         framerule=0.4pt,rulecolor=\color{black!30},xleftmargin=0.5em,xrightmargin=0.5em}
 \newcolumntype{Y}{>{\raggedright\arraybackslash}X}
 
-% \TODO marks text that still has to be written or checked.
-\newcommand{\TODO}[1]{\textcolor{red}{\textbf{[TODO: #1]}}}
 \newcommand{\Acc}{\mathcal{A}_t}  % accepted set
 \newcommand{\Sel}{\mathcal{S}_t}  % selected cohort
 \newcommand{\code}[1]{\texttt{#1}}
-\newcommand{\fpm}[1]{{\setlength{\fboxsep}{1pt}\colorbox{red!75!black}{\textcolor{white}{\tiny\bfseries #1}}}}
 \setlength{\emergencystretch}{2em}
 % let pages carry more floats and fewer half-empty float pages
 \renewcommand{\topfraction}{0.9}
 \renewcommand{\bottomfraction}{0.8}
 \renewcommand{\textfraction}{0.07}
-\renewcommand{\floatpagefraction}{0.8}
+\renewcommand{\floatpagefraction}{0.65}
 \setcounter{topnumber}{3}
 \setcounter{bottomnumber}{2}
 \setcounter{totalnumber}{5}
@@ -76,14 +73,22 @@ and cross-run reproducibility only under identical round membership.
 {\small\setcounter{tocdepth}{1}\tableofcontents}
 \bigskip
 
-\input{sections/intro}
-\input{sections/background}
+% 1 problem, 2 why hard, 3 current approaches, 4 their drawbacks, 5 our solution, 6 how it works,
+% 7 comparison, 8 conclusion, 9 drawbacks and future work, 10 references
+\input{sections/problem}
+\input{sections/challenges}
+\input{sections/approaches}
+\input{sections/drawbacks}
+\input{sections/solution}
 \input{sections/design}
 \input{sections/implementation}
 \input{sections/evaluation}
-\input{sections/discussion}
 \input{sections/conclusion}
+\input{sections/limitations}
 
+% Section 10
+\clearpage
+\addcontentsline{toc}{section}{10~~References}
 {\small
 \bibliographystyle{plain}
 \bibliography{refs}}

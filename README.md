@@ -19,10 +19,13 @@ run (invariants C1 to C10), and break on purpose (failpoints and a userspace cha
 | | |
 |---|---|
 | [report/main.pdf](report/main.pdf) | Final report (LaTeX sources in `report/main.tex`, `report/sections/`) |
+| [presentation/DFL_presentation.pptx](presentation/DFL_presentation.pptx) | The 10-minute talk, with speaker notes (regenerate with `python scripts/build_slides.py`) |
+| [DEMO_GUIDE.md](DEMO_GUIDE.md) | Live-evaluation runbook: single laptop (offline), two laptops on a LAN, the SLURM cluster, the GPU server; talking points, troubleshooting |
 | [report/REPORT.md](report/REPORT.md) | The full results write-up: every experiment, number and caveat, with the status table |
 | [docs/README.md](docs/README.md) | Documentation, from first principles to the code: Raft and the round protocol, privacy and robustness, extensions, operations, every experiment |
 | [figures/README.md](figures/README.md) | Index of every result figure and summary table, and the script that makes it |
-| [scripts/demo/README.md](scripts/demo/README.md) | Runbook for the six-act live demo |
+| [figures/diagrams/README.md](figures/diagrams/README.md) | System and protocol diagrams (architecture, round lifecycle, pipelines, SecAgg and failover sequences, gossip, SWIM, deployment) |
+| [scripts/demo/README.md](scripts/demo/README.md) | Per-act reference for the six-act live demo |
 | [DFL_Writeup.pdf](DFL_Writeup.pdf) | The original proposal (Appendix C of the report compares it with what was delivered) |
 
 ## Headline results
@@ -33,7 +36,7 @@ All measured on the final code, 3 seeds unless stated; deployed runs on 1 to 5 S
 |---|---|
 | Emulation = deployment (E0) | In-process emulation and a 10-process gRPC deployment give bit-identical models (3 of 3 seeds); the same holds for deployed FedLoRA adapters |
 | Leader failover (E5) | Leader killed in each of 8 phases, plain and SecAgg: 80 of 80 runs pass every checker; new leader in 1.1–1.7 s, next commit 1.7–6.2 s later |
-| Raft | Our own Raft passes 10,000 randomized fault schedules (3 replicas) and 2,000 (5 replicas); 5 planted bugs are each caught |
+| Raft | Our own Raft passes 10,000 randomized fault schedules (3 replicas) and 2,000 (5 replicas) ([log](figures/raft_sim_summary.log)); 5 planted bugs are each caught |
 | Integration run | 200 SecAgg+ rounds on CIFAR-10 under repeated leader kills, partitions, pauses and client crashes: all checkers green (24 leader terms, 3,995 updates counted once, 200 aggregates recomputed bit for bit) |
 | Secure aggregation (E7) | SecAgg+ per-client cost grows logarithmically (log-log slope 0.2 vs 1.0 for classic); its price is aborts above about 10% dropout |
 | Privacy vs robustness (E6) | Robust aggregation over SecAgg groups of size g faces 1 − (1 − f)^g poisoned groups, matched within 2 points by measurement |
@@ -51,7 +54,24 @@ python -m venv .venv
 .\.venv\Scripts\python scripts\gen_proto.py
 ```
 
-`llm` is only needed for E10 (FedLoRA), `dash` for the live dashboard.
+`llm` is only needed for E10 (FedLoRA), `dash` for the live dashboard, `track` (`wandb`, `huggingface_hub`) for the
+optional result mirrors below. On Linux use `.venv/bin/python` and the CPU or CUDA torch wheel of the machine.
+
+### Results off git: Weights & Biases and Hugging Face (optional)
+
+Put `WANDB_API_KEY`, `WANDB_ENTITY`, `HF_TOKEN` and `HF_USER` in a `.env` file at the repo root (gitignored, never
+committed). Then:
+
+```powershell
+$env:DFL_WANDB = "1"                                  # emulation runs mirror every metrics row to W&B live
+python -m dfl.obs.wandb_sink runs/<run_id> ...        # upload finished runs (deployed runs, archives): one W&B run each
+python scripts/publish_results.py wandb --project dfl-final   # summary tables + figures as one W&B run and artifact
+python scripts/publish_results.py hf --repo <user>/dfl-results # figures, run archives, report, slides -> private HF dataset
+```
+
+`runs/<run_id>/metrics.jsonl` stays the source of truth; the mirrors never change or break a run. The project's own
+copies: W&B project `iamsid44-iiit-hyderabad/dfl-final` (every archived and rerun run) and the private HF dataset
+`siddarthg44/dfl-results` (figures, the three run archives in `runs/_archive/`, the report).
 
 ## Run
 

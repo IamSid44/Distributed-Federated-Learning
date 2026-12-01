@@ -348,7 +348,8 @@ class LiveState:
             r = self.rounds[rid] = {"round_id": rid, "phase": None, "timeline": [], "secagg": None,
                                     "deadline_ms": None, "accepted": [], "submits": {}, "outcome": None,
                                     "model_hash": None, "inputs": None, "test_acc": None, "test_loss": None,
-                                    "asr": None,
+                                    "asr": None, "bytes_up": None, "bytes_down": None, "ctrl_bytes": None,
+                                    "cum_bytes": None,
                                     "duration_s": None, "abort_reason": None, "opened_ts": None,
                                     "closed_ts": None}
         return r
@@ -440,7 +441,8 @@ class LiveState:
         elif s == "metrics" and rid is not None:
             r = self._round(rid)
             outcome = ev.get("outcome")
-            for k in ("test_acc", "test_loss", "abort_reason", "asr"):
+            for k in ("test_acc", "test_loss", "abort_reason", "asr", "bytes_up", "bytes_down", "ctrl_bytes",
+                      "cum_bytes"):
                 if ev.get(k) is not None:
                     r[k] = ev[k]
             if ev.get("contributing") is not None:

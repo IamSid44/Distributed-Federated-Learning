@@ -40,7 +40,7 @@ The demo has five acts plus an optional sixth. Each act is one chaos scenario st
 pre-trained checkpoint and ending on the post-run and live checkers with one green or red banner.
 \code{python scripts/demo/demo.py prepare} runs once; then \code{python scripts/demo/demo.py act1}
 \dots{} \code{act6} each start the dashboard (\code{python -m dfl.obs.dashboard}) and stream the run
-into it; \code{scripts/demo/README.md} is the runbook.
+into it; \code{scripts/demo/README.md} is the per-act runbook, and \code{DEMO\_GUIDE.md} at the repository root is the full live-evaluation guide: setup on a single laptop (offline), two laptops on a LAN, the SLURM cluster and the GPU server, with talking points and troubleshooting.
 \begin{enumerate}
   \item Emulation and a 3-replica deployment give the same final model hash.
   \item The leader is killed at several phases, and the new one resumes from the log and recomputes

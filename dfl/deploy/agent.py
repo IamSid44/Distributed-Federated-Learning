@@ -252,6 +252,10 @@ def spawn(argv: list[str], **kw) -> subprocess.Popen:
     global _job
     if not WIN:
         return subprocess.Popen(argv, start_new_session=True, **kw)
+    # Plans are portable (repo-relative POSIX paths, e.g. --python .venv/Scripts/python.exe), but Windows
+    # cannot start a relative executable written with forward slashes: normalize it to backslashes.
+    if argv and "/" in argv[0]:
+        argv = [os.path.normpath(argv[0]), *argv[1:]]
     if _job is None:
         try:
             _job = KillJob()

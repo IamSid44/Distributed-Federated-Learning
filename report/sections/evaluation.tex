@@ -1,4 +1,4 @@
-\section{Evaluation}\label{sec:evaluation}
+\section{How it compares with other approaches}\label{sec:evaluation}
 
 Every result below was measured on the merged code with all fixes of
 Section~\ref{sec:impl-audit}, on 18--19 November 2026, on the SLURM CPU cluster and a GPU server.
@@ -9,6 +9,53 @@ SWIM (five seeds). MNIST results are the specification baseline the proposal ask
 turned out too easy to separate methods, CIFAR-10~\cite{krizhevsky2009} (and FEMNIST~\cite{caldas2018leaf}
 for E1) carry the headline comparisons. Simulated times come from the emulator's clock; deployed
 times are wall-clock times on a shared cluster.
+
+% ------------------------------------------------------------------------------------------------
+\subsection{Experimental setup and baselines}\label{sec:eval-setup}
+
+Each mechanism of Section~\ref{sec:design} is compared with the alternative that a reader would
+otherwise use. Table~\ref{tab:comparisons} lists the comparisons, the experiment that makes each, and
+the data it runs on; the subsections that follow report them in that order, closest to the
+specification first, then fault tolerance, then privacy and robustness, then the extensions.
+
+\begin{table}[htbp]
+\centering\footnotesize
+\caption{Comparisons made in this section.}\label{tab:comparisons}
+\begin{tabularx}{\linewidth}{@{}l Y Y Y@{}}
+\toprule
+Experiment & Compared & Data & Hardware \\
+\midrule
+E0 & emulation against a 10-process gRPC deployment & MNIST & SLURM CPU nodes \\
+E1 & centralized training against FedAvg under IID, Dirichlet and two-class splits & MNIST, CIFAR-10, FEMNIST & SLURM CPU cluster, GPU server \\
+E2, E3 & plain FedAvg against FedProx; sample weighting against uniform; local epochs $E$ & MNIST, CIFAR-10 & same \\
+E4, E11 & synchronous FedAvg with deadlines and $K$ against over-selection and FedBuff, under stragglers and crashes & CIFAR-10 (E4), MNIST (E11) & simulated clock; E11 also deployed on the SLURM cluster \\
+E5 & leader killed in each of 8 phases against the no-fault run of the same seed (and the Raft torture simulator) & MNIST (small CNN, 4 rounds per run) & SLURM CPU nodes \\
+E7 & classic SecAgg against SecAgg+ against an unmasked plain sum & synthetic vectors, $d=10^5$, $n=10$ to 1000 & one process, no network \\
+E9 & no DP against central against distributed DP; gradient inversion, membership inference & MNIST, CIFAR-10 & emulation \\
+E8, E6 & undefended FedAvg against median, trimmed mean, Krum, Multi-Krum, norm clipping, FLTrust, with and without SecAgg groups & MNIST, CIFAR-10 & emulation \\
+E10 & full fine-tuning against naive, FFA and FLoRA LoRA & Dolly-15k (Qwen2.5-0.5B, 1.5B); six text domains (Qwen2.5-0.5B-Instruct) & GPU server \\
+E12 & full retraining against exact rollback against FedEraser & MNIST with canary images & emulation \\
+E13 & float32 uplink against compressors, with and without error feedback & MNIST, CIFAR-10 & emulation \\
+E14 & coordinator-based FL against gossip topologies, SWIM membership & CIFAR-10, MNIST & emulation, discrete-event simulator \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Datasets and models.} MNIST with the CNN of McMahan et~al.\ is the specification baseline
+(proposal G1) and CIFAR-10 with a GroupNorm CNN carries the headline comparisons, since MNIST turned
+out too easy to separate methods. FEMNIST gives a natural, writer-based non-IID split. The language
+model experiments use Dolly-15k and six text domains with Qwen2.5 models. Section~\ref{sec:eval-spec}
+gives the exact client counts and splits.
+
+\paragraph{Seeds and statistics.} Three seeds (0, 1, 2) per configuration, reported as means, with the
+exceptions listed above. A difference inside the seed spread is not claimed as an effect.
+
+\paragraph{Hardware.} Deployed runs (E0, E5, E11 and the integration run) use 1--5 nodes of a SLURM
+CPU cluster, one process per role; E10 and the emulation sweeps use a GPU server. Two GPU laptops on
+a LAN and a single laptop in loopback mode serve the live demonstration
+(Appendix~\ref{app:demo}). The baseline of E5 is the run of the same seed without a fault (five
+reference runs per mode); a non-replicated coordinator has no successor, so its crash ends the run by
+construction, and we did not run that baseline.
 
 % ------------------------------------------------------------------------------------------------
 \subsection{Emulation and deployment agree (E0)}\label{sec:eval-e0}
@@ -42,7 +89,7 @@ The specification setup is MNIST with the CNN of McMahan et~al.~\cite{mcmahan201
 parameters), $N=5$ clients, $K=3$, $E=2$ local epochs, $B=32$, $\eta=0.05$, 50 rounds, 3 seeds.
 
 \paragraph{MNIST is too easy for this setup.} Every split reaches 98--99\%, and the largest gap to
-centralized training is 1.2 points (two-class), so most method differences sit inside the seed
+centralized training is 1.1 points (two-class), so most method differences sit inside the seed
 spread. With $N=5$ and every client selected every round, non-IID effects are barely visible, and
 $K$ never exercises partial participation (it matters only once clients drop out or straggle, E4).
 The ``95\% of centralized'' target is met trivially by every split. We therefore reran E1--E4 on
@@ -64,12 +111,12 @@ exactly $2\cdot P\cdot 4\,\mathrm{B}\cdot|\Sel| = 66.5$\,MB, as predicted.
 \toprule
 split & MNIST & CIFAR-10 & FEMNIST \\
 \midrule
-centralized & 99.30 & 78.6 & 85.3 \\
-IID & 99.27 & 76.6 & 85.9 \\
-Dirichlet $\alpha=1.0$ & 99.24 & 74.9 & --- \\
-Dirichlet $\alpha=0.5$ & 99.22 & 73.9 & --- \\
-Dirichlet $\alpha=0.1$ & 98.96 & 68.9 & --- \\
-two classes per client & 98.14 & 65.1 & --- \\
+centralized & 99.31 & 78.6 & 85.3 \\
+IID & 99.26 & 76.6 & 85.9 \\
+Dirichlet $\alpha=1.0$ & 99.25 & 74.9 & --- \\
+Dirichlet $\alpha=0.5$ & 99.20 & 73.9 & --- \\
+Dirichlet $\alpha=0.1$ & 98.93 & 68.9 & --- \\
+two classes per client & 98.17 & 65.1 & --- \\
 natural writer split & --- & --- & 82.0 \\
 \bottomrule
 \end{tabular}
@@ -89,7 +136,7 @@ partly close the non-IID gap; neither does. On CIFAR-10, all variants end at 66.
 $\alpha=0.1$ and 75.6--76.4\% under quantity skew; unweighted FedProx with $\mu=0.1$ is lowest in
 both ($-0.6$ points). On MNIST, under quantity skew, label skew ($\alpha=0.1$) and two-class splits,
 weighting by $n_k$ versus uniform changes final accuracy by under 0.1 points; FedProx with
-$\mu=0.01$ matches FedAvg, and $\mu=0.1$ is worse everywhere ($-0.4$ points under two-class skew)
+$\mu=0.01$ stays within 0.3 points of FedAvg over the last five rounds, and $\mu=0.1$ is worse everywhere ($-0.7$ points under two-class skew)
 because it holds clients close to a global model that is itself far from their optimum.
 
 \begin{figure}[htbp]
@@ -102,8 +149,8 @@ because it holds clients close to a global model that is itself far from their o
 IID data, 70\% accuracy takes 127 rounds (3.8\,GB) at $E=1$ and 32 rounds (0.96\,GB) at $E=10$.
 Under $\alpha=0.5$ the saving shrinks (168 to 52 rounds) and costs $3\times$ the computation (516
 versus 168 epochs of local work). Final accuracy peaks at $E=2$ (75.9\% IID, 73.7\% at
-$\alpha=0.5$) and falls slightly for larger $E$: client drift. On MNIST IID data, 99\% takes 6
-rounds (399\,MB) at $E=1$ but 2 rounds (133\,MB) at $E=10$: $3\times$ fewer bytes for $3\times$ more
+$\alpha=0.5$) and falls slightly for larger $E$: client drift. On MNIST IID data, 99\% takes 6.3
+rounds (421\,MB) at $E=1$ but 2 rounds (133\,MB) at $E=10$: $3\times$ fewer bytes for $3\times$ more
 computation. Under two-class skew more local epochs buy nothing there: 97\% takes about 14 rounds
 whatever $E$ is, and 98\% is never reached, because local models drift apart and the extra epochs
 are spent drifting.
@@ -378,12 +425,12 @@ $\mathcal{N}(0,(mC)^2)$ per coordinate on an update clipped to norm $C$).}\label
 \toprule
 What the server sees & PSNR & SSIM \\
 \midrule
-one client's update, 1 image & 32.8\,dB & 0.94 \\
-one client's update, batch of 4 & 31.0\,dB & 0.92 \\
-clipped + noise, $m=10^{-3}$ & 28.9\,dB & 0.90 \\
-clipped + noise, $m=10^{-2}$ & 17.2\,dB & 0.62 \\
-one client's distributed-DP share ($\sigma=1$, $K=14$) & 10.3\,dB & 0.01 \\
-SecAgg sum of 20 single-image updates & 25.6\,dB & 0.84 \\
+one client's update, 1 image & 33.7\,dB & 0.93 \\
+one client's update, batch of 4 & 36.2\,dB & 0.93 \\
+clipped + noise, $m=10^{-3}$ & 29.7\,dB & 0.89 \\
+clipped + noise, $m=10^{-2}$ & 16.7\,dB & 0.61 \\
+one client's distributed-DP share ($\sigma=1$, $K=14$) & 10.2\,dB & 0.01 \\
+SecAgg sum of 20 single-image updates & 29.3\,dB & 0.86 \\
 \bottomrule
 \end{tabular}
 \end{table}
@@ -872,3 +919,77 @@ consensus distance (bottom); churn and crashes are in \code{e14\_churn.png} and
 \caption{SWIM: detection time against group size (left) and false deaths against message loss
 (right).}\label{fig:swim}
 \end{figure}
+
+% ------------------------------------------------------------------------------------------------
+\subsection{What worked}
+
+\paragraph{Determinism as a verification tool.} Deriving every random draw from (seed, client,
+round) and summing fixed-point encodings in client-id order turned three hard questions into hash
+comparisons: does deployment behave like emulation (E0, and E10 for an LLM adapter), does a new
+leader finish a round exactly as the old one would have (C3, and 30 of 30 plain-mode failovers
+bit-identical to the no-fault run), and does exact unlearning equal retraining (21 of 21 runs). The
+same property makes C3 a recomputation rather than a plausibility check.
+
+\paragraph{Consensus for the dangerous decision only.} The one decision secure aggregation cannot
+get wrong, which clients survived, is exactly the one committed through Raft before any unmask
+request (C9), and each client enforces the never-both rule locally (C7). Tensors stay out of the log:
+3.1\,kB of log per round against 30\,MB of data, so the replicated state machine never became the
+bottleneck and needed no snapshots.
+
+\paragraph{Breaking things on purpose.} The chaos engine found four liveness gaps that no unit test
+had found (Section~\ref{sec:eval-ws0}), and the code audit found bugs no run had triggered
+(Table~\ref{tab:audit}). Making failpoints committed \code{ChaosMark} entries made fault injection
+itself deterministic across machines and leaders.
+
+\subsection{Lessons}
+
+\begin{itemize}
+  \item \textbf{Safe is not live.} Every experiment kept safety, but liveness is a separate,
+    measurable property: $K=18$ of 20 stalls a run under stragglers (E4); SecAgg+ aborts most rounds
+    at 30\% dropout (E7); the missing pre-vote cost 7 avoidable leader changes in the integration
+    run; and C10 holds across runs only when timing faults do not change round membership.
+  \item \textbf{Grouping amplifies poisoning.} The privacy group size $g$ raises the effective
+    attacker fraction to $1-(1-f)^g$, and the measured poisoned fraction matched the formula within
+    2 points (E6).
+  \item \textbf{Robust rules degenerate with few inputs.} With 4 group means, median and trimmed mean
+    are the same function, and with 2 both are the mean; Krum tolerates no poisoned group at all.
+  \item \textbf{Robustness does not transfer from easy data.} Median and trimmed mean stop the
+    backdoor on MNIST and fail on CIFAR-10, and ALIE hurts robust rules more than plain FedAvg (E8).
+  \item \textbf{Distributed DP over-noises.} Noise sized for $K$ survivors is $\sqrt{\text{cohort}/K}$
+    too large when everyone survives, a visible accuracy cost (E9).
+  \item \textbf{Stragglers cost time even when accuracy is unchanged}, and asynchrony removes that
+    cost: FedBuff reached the same accuracy $10\times$ faster under faults (E11).
+  \item \textbf{Measure the schedule, not only the method.} A first E10 headline compared rules
+    after a fixed 50 rounds, when they had all over-trained; its ranking was the ranking of
+    over-training. With early stopping on a validation split the rules end within 0.05 perplexity of
+    each other, and bytes are what separates them.
+\end{itemize}
+
+% ------------------------------------------------------------------------------------------------
+\subsection{Trade-offs at a glance}\label{sec:eval-tradeoffs}
+
+Every mechanism buys a guarantee and pays for it. Table~\ref{tab:tradeoffs} puts the benefit next to
+the measured cost.
+
+\begin{table}[htbp]
+\centering\footnotesize
+\caption{Benefit and measured cost of each mechanism.}\label{tab:tradeoffs}
+\begin{tabularx}{\linewidth}{@{}l Y Y@{}}
+\toprule
+Mechanism & Benefit (measured) & Cost (measured) \\
+\midrule
+Raft-replicated rounds, fencing, idempotent submissions & 80 of 80 failover runs pass C1--C9; 30 of 30 plain failovers bit-identical to the no-fault run (E5) & 3.1\,kB of log per round; 1.1--1.7\,s to a new leader, 1.7--6.2\,s to the next commit; 7 avoidable leader changes without pre-vote \\
+Deterministic fixed-point aggregation & deployment equals emulation bit for bit (E0, E10); every committed aggregate recomputed (C3); exact unlearning equals retraining (21 of 21) & C10 holds only under identical round membership; SecAgg kills during key exchange abort the round (10 of 40 runs not bit-identical) \\
+Deadline and minimum participation $K$ & every round commits for $K\le14$ of 20 under $5\times$ stragglers and 10\% crashes (E4) & at $K=18$, 230 rounds abort, 555\,s against 116\,s, one seed in three stalls \\
+Asynchronous FedBuff & $10\times$ faster than sync to the same accuracy under faults; 97\% in 14\,s against 36\,s deployed (E11) & central DP costs more points (95.6 against 96.8\%); plain mode only \\
+Secure aggregation (SecAgg+) & server sees only group sums; per-client cost slope 0.20 against 1.04 (E7) & key exchange is 1.3\,s of a 2.9\,s round; aborts of 50--100\% of rounds at 30\% dropout; a sum of 20 single-image updates still inverts (29.3\,dB) \\
+Robust aggregation (Krum, Multi-Krum) & CIFAR-10 backdoor success 0.5--6\% against 98\% undefended (E8) & clean accuracy 32.8 against 64.7\% for Krum; ALIE hurts robust rules more than FedAvg \\
+Grouping for privacy (group size $g$) & each client hidden among $g$ & poisoned-group fraction $1-(1-f)^g$, matched within 2 points (E6) \\
+Differential privacy & formal $(\varepsilon,\delta)$; defeats gradient inversion of a client's share & MNIST 96.7\% at $\varepsilon=5.7$ with 100 clients per round, 53\% with 20; distributed noise about $1.2\times$ central \\
+LoRA instead of full fine-tuning & $84\times$ (naive) and $150\times$ (FFA) fewer upload bytes, 1.5B (E10) & perplexity within 0.05 of full fine-tuning; FFA needs a higher rank; FLoRA download is $8\times$ its upload \\
+Update compression & $4\times$ to $50\times$ fewer uplink bytes on MNIST at a cost of at most 0.13 points; $22\times$ fewer bytes to target on CIFAR-10 with scaled sign (E13) & top-1\% costs 4.8 points on CIFAR-10; error feedback hurts unbiased compressors \\
+Gossip without a coordinator & no single point of failure; exponential graph matches complete with $17\times$ fewer messages (E14) & no global model; ring falls to 56.9\% at $n=256$; Byzantine robustness and SecAgg not combined \\
+Exact unlearning by rollback & equals full retraining bit for bit, at 0.67 of the cost (E12) & re-executes every round after the client joined \\
+\bottomrule
+\end{tabularx}
+\end{table}

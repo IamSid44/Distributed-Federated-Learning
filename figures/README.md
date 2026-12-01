@@ -1,6 +1,6 @@
 # Figures and summary tables
 
-Every file here was produced by a script in [`analysis/`](../analysis) from the run directories under `runs/`, which are not committed. Each summary CSV lists the run id of every run behind it. To regenerate a figure, run the experiment (`python -m dfl.exp <ID> ...`, see [report/REPORT.md](../report/REPORT.md), Appendix A) and then its analysis script. The `cifar_`, `femnist_` and `mnist_` prefixes mark dataset variants of the same experiment; files without a prefix are the MNIST specification baseline unless stated.
+Every file here was produced by a script in [`analysis/`](../analysis) from the run directories under `runs/`, which are not committed. Per-run CSVs (`e0`, `e1`, `cifar_e1`, `femnist_e1`, `e5_runs`, `e8`, `cifar_e8`, `e10dep`) list the run id of every run behind them; the other summary CSVs are aggregated over seeds, and their runs are found by the experiment name in the run directory. The raw runs are in `runs/_archive/*.tar.gz` (extract into `runs/` to regenerate). To regenerate a figure, run the experiment (`python -m dfl.exp <ID> ...`, see [report/REPORT.md](../report/REPORT.md), Appendix A) and then its analysis script. The `cifar_`, `femnist_` and `mnist_` prefixes mark dataset variants of the same experiment; files without a prefix are the MNIST specification baseline unless stated.
 
 | Experiment | Files | What they show | Script |
 |---|---|---|---|

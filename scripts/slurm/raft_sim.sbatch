@@ -31,4 +31,5 @@ COUNT=$(( TOTAL - FIRST < PER ? TOTAL - FIRST : PER ))
 if [ "$COUNT" -le 0 ]; then echo "nothing to do for task $I/$N"; exit 0; fi
 echo "host=$(hostname) task=$I/$N nodes=$NODES seeds=[$FIRST, $((FIRST + COUNT))) duration_ms=$DURATION_MS"
 python -u -m dfl.raft.sim --seeds "$COUNT" --first "$FIRST" --nodes "$NODES" \
-    --duration-ms "$DURATION_MS" --workers "${SLURM_CPUS_PER_TASK:-8}"
+    --duration-ms "$DURATION_MS" --workers "${SLURM_CPUS_PER_TASK:-8}" \
+    --out "runs/raft_sim/${SLURM_JOB_ID:-local}_${I}of${N}_n${NODES}.json"

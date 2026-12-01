@@ -8,21 +8,21 @@ python -m dfl.exp <ID> [--variant V] [--seeds 0 1 2] [--dry-run] [--backend slur
 
 Figures come only from [analysis/](../analysis/) scripts, which `dfl.exp` runs after the steps. How the runs are actually executed on the GPU server and the cluster is in chapter [05](05-codebase-and-operations.md), section 5.9.
 
-**Which numbers are final.** The "Status of results" table of [report/REPORT.md](../report/REPORT.md) decides. Every result measured on the merged code (18 to 19 November, three seeds unless stated) is *final* there and quoted below. The one *superseded* result is the 50-round E10 headline, which over-trained; its perplexity comparison is replaced by the early-stopping rerun (`headline_es`), and its byte numbers stand.
+**Which numbers are final.** The "Status of results" table of [report/REPORT.md](../report/REPORT.md) decides. Every result measured on the merged code (18 to 19 November, three seeds unless stated) is *final* there and quoted below. The MNIST specification runs (E1 to E4, E6) and the gradient inversion were rerun on 1 December on the final code, because their raw runs had not been archived; E1, E4 and E6 moved by at most 0.05 points, a few E2 and E3 final-round values by up to 1.7 points where a single seed dips at the last round (inside the seed spread; the last-five-round averages agree), and the inversion PSNRs by up to 5 dB. No conclusion changed. The raw runs of every result are now in `runs/_archive/`. The one *superseded* result is the 50-round E10 headline, which over-trained; its perplexity comparison is replaced by the early-stopping rerun (`headline_es`), and its byte numbers stand.
 
 ## 6.1 Overview
 
 | ID | Question | Variants | Status (19 Nov 2026) |
 |---|---|---|---|
 | E0 | do emulation and deployment give the same model? | default | final (3 of 3 seeds bit-identical) |
-| E1 | FedAvg vs centralized under skew | mnist, cifar, femnist | MNIST final (specification baseline; too easy); CIFAR-10 and FEMNIST final |
-| E2 | sample weighting, FedProx | mnist, cifar | MNIST final (specification baseline); CIFAR-10 final |
-| E3 | local epochs vs rounds and bytes | mnist, cifar | MNIST final (specification baseline); CIFAR-10 final |
-| E4 | stragglers, deadlines, `K`, crashes | mnist, cifar | MNIST final (specification baseline); CIFAR-10 final |
+| E1 | FedAvg vs centralized under skew | mnist, cifar, femnist | MNIST final, rerun 1 Dec (specification baseline; too easy); CIFAR-10 and FEMNIST final |
+| E2 | sample weighting, FedProx | mnist, cifar | MNIST final, rerun 1 Dec (specification baseline); CIFAR-10 final |
+| E3 | local epochs vs rounds and bytes | mnist, cifar | MNIST final, rerun 1 Dec (specification baseline); CIFAR-10 final |
+| E4 | stragglers, deadlines, `K`, crashes | mnist, cifar | MNIST final, rerun 1 Dec (specification baseline); CIFAR-10 final |
 | E5 | leader failover and chaos | failpoints, chaos, integration | failpoint matrix final (80 runs); chaos scenarios and 200-round integration run final (all checkers green) |
 | WS0 | 50 rounds of mixed chaos, twice, same result | (cluster script) | final: C10 fails under partitions |
-| RAFT | Raft safety over many seeds | default | final (10,000 seeds with 3 replicas, 2,000 with 5) |
-| E6 | group size vs backdoor | mnist, cifar | MNIST final, but degenerate by construction; CIFAR-10 final |
+| RAFT | Raft safety over many seeds | default | final (10,000 seeds with 3 replicas, 2,000 with 5; `figures/raft_sim_summary.log`) |
+| E6 | group size vs backdoor | mnist, cifar | MNIST final, rerun 1 Dec, but degenerate by construction; CIFAR-10 final |
 | E7 | SecAgg cost | default, large | final (classic vs SecAgg+ vs plain to n = 1000, abort rate) |
 | E8 | defense × attack × fraction | mnist, cifar | final (3 seeds, 378 runs each) |
 | E9 | DP cost, MIA, gradient inversion | mnist, cifar, inversion, shadow | final |
@@ -60,10 +60,10 @@ Figures come only from [analysis/](../analysis/) scripts, which `dfl.exp` runs a
 
 | Split | Accuracy |
 |---|---|
-| centralized | 99.30% |
-| IID | 99.27% |
-| Dirichlet 1.0 / 0.5 / 0.1 | 99.24% / 99.22% / 98.96% |
-| two-class | 98.14% |
+| centralized | 99.31% |
+| IID | 99.26% |
+| Dirichlet 1.0 / 0.5 / 0.1 | 99.25% / 99.20% / 98.93% |
+| two-class | 98.17% |
 
 Bytes per round are exactly `2 · P · 4 · 5 = 66.5 MB`. Every split meets "95% of centralized" trivially.
 
@@ -79,7 +79,7 @@ Bytes per round are exactly `2 · P · 4 · 5 = 66.5 MB`. Every split meets "95%
 
 **Expect.** Weighting matters only when client sizes differ a lot *and* their data differ; FedProx helps when drift is strong, and a too-large `μ` holds clients too close to a poor global model.
 
-**Result (MNIST, final).** Weighted vs unweighted differ by under 0.1 points everywhere (inside the seed spread). FedProx `μ = 0.01` matches FedAvg; `μ = 0.1` is worse (about −0.4 points under two-class and Dirichlet 0.1). So on MNIST with 5 clients, the writeup's "weighting and FedProx partly close the gap" is **not supported**.
+**Result (MNIST, final).** Weighted vs unweighted differ by under 0.1 points everywhere (inside the seed spread). FedProx `μ = 0.01` stays within 0.3 points of FedAvg over the last five rounds (one seed dips at the final round); `μ = 0.1` is worse (−0.7 points under two-class, −0.3 under Dirichlet 0.1). So on MNIST with 5 clients, the writeup's "weighting and FedProx partly close the gap" is **not supported**.
 
 **Result (CIFAR-10, final).** Still no difference beyond the seed spread: 66.6 to 67.3% under Dirichlet 0.1, 75.6 to 76.4% under quantity skew; unweighted FedProx with `μ = 0.1` is lowest in both (−0.6 points). The writeup's claim is not supported on CIFAR-10 either.
 
@@ -93,7 +93,7 @@ Bytes per round are exactly `2 · P · 4 · 5 = 66.5 MB`. Every split meets "95%
 
 **Expect.** More local epochs cut rounds on IID data but help little under strong skew, because extra epochs are spent drifting (chapter [01](01-foundations.md), B.4).
 
-**Result (MNIST, final).** IID: reaching 99% takes 6 rounds (399 MB) at `E = 1` and 2 rounds (133 MB) at `E = 10`, saturating at `E = 5`. Two-class: 95% of centralized takes 7.3 rounds at `E = 1` and 6 at `E = 10`; 97% takes about 14 rounds whatever `E` is; 98% is never reached in 15 rounds. The writeup's "10 to 100× fewer rounds" is not reproduced in this easy regime.
+**Result (MNIST, final).** IID: reaching 99% takes 6.3 rounds (421 MB) at `E = 1` and 2 rounds (133 MB) at `E = 10`, saturating at `E = 5`. Two-class: 95% of centralized takes 7.3 rounds at `E = 1` and 6.3 at `E = 10`; 97% takes about 14 rounds whatever `E` is; 98% is never reached in 15 rounds. The writeup's "10 to 100× fewer rounds" is not reproduced in this easy regime.
 
 **Result (CIFAR-10, final).** More local epochs still buy communication. IID: 70% takes 127 rounds (3.8 GB) at `E = 1` and 32 rounds (0.96 GB) at `E = 10`, about 4× fewer. Under Dirichlet 0.5 the saving shrinks (168 → 52 rounds) and costs 3× the computation (516 vs 168 epochs of local work). Final accuracy peaks at `E = 2` (75.9% IID, 73.7% Dirichlet 0.5) and falls slightly for larger `E`: client drift.
 
@@ -262,12 +262,12 @@ With 30% dropout the *average* neighbourhood keeps `0.7k > t` survivors, but wit
 
 | What the server sees | PSNR | SSIM |
 |---|---|---|
-| one client's update, 1 image | 32.8 dB | 0.94 |
-| one client's update, batch of 4 | 31.0 dB | 0.92 |
-| clipped + noise, scale 10⁻³ | 28.9 dB | 0.90 |
-| clipped + noise, scale 10⁻² | 17.2 dB | 0.62 |
-| one client's distributed-DP share (σ = 1, K = 14) | 10.3 dB | 0.01 |
-| SecAgg sum of 20 single-image updates | 25.6 dB | 0.84 |
+| one client's update, 1 image | 33.7 dB | 0.93 |
+| one client's update, batch of 4 | 36.2 dB | 0.93 |
+| clipped + noise, scale 10⁻³ | 29.7 dB | 0.89 |
+| clipped + noise, scale 10⁻² | 16.7 dB | 0.61 |
+| one client's distributed-DP share (σ = 1, K = 14) | 10.2 dB | 0.01 |
+| SecAgg sum of 20 single-image updates | 29.3 dB | 0.86 |
 
 Plain updates give the digit back almost exactly; a distributed-DP share destroys it. Caveat worth stating: at one step from initialization with labels known, even the SecAgg *sum* of 20 updates still inverts to recognizable digits. SecAgg hides who contributed what, not what the batch contained; the worst-case protection is DP.
 

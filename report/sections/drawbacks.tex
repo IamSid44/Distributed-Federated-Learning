@@ -1,0 +1,66 @@
+\section{Drawbacks of current approaches}\label{sec:drawbacks}
+
+Each approach of Section~\ref{sec:approaches} solves its own problem well. The gaps appear where
+they meet, and in what they assume about the server.
+
+\paragraph{A single coordinator loses or duplicates rounds.} In FedAvg and in the common
+frameworks~\cite{beutel2020flower,he2020fedml,ryffel2018pysyft} the server's round state is the
+memory of one process. If it crashes after accepting some updates, the restarted server either
+drops them (a lost round) or accepts them again when clients retry (a duplicate), and there is no
+verifiable record of which updates a published model contains. These frameworks assume a reliable
+server; they make clients and networks fault tolerant, not the coordinator.
+
+\paragraph{Secure-aggregation state lives in one server.} The protocol of~\cite{bonawitz2017}
+presupposes that one server decides who survived and then asks for exactly one kind of share per
+client. If that server is replaced mid-protocol, the successor has no record of the decision. It
+either restarts and re-asks, which risks revealing both share types for one client and so breaks
+privacy, or it aborts, which breaks liveness. Making secure aggregation survive a coordinator failover
+is a consensus problem that the protocol papers do not address.
+
+\paragraph{Robust aggregation needs what secure aggregation hides.} Median, Krum and FLTrust
+inspect individual updates~\cite{yin2018,blanchard2017,cao2021fltrust}; secure aggregation reveals only
+their sum. Combining them by grouping is possible, but the poisoned fraction grows to $1-(1-f)^g$
+(Section~\ref{sec:ch-byz}), and the robust rules that work on easy data do not carry over to harder
+data. Client-side clipping, which both DP and robustness rely on, cannot be verified by the server
+under secure aggregation.
+
+\paragraph{DP noise is sized for a cohort that dissolves.} Distributed DP sizes each client's noise
+share for the number of survivors~\cite{mcmahan2018dp}. If more clients survive than assumed, the
+sum is noisier than necessary; if fewer, the guarantee weakens. Rounds that lose clients to
+deadlines or to secure-aggregation dropouts therefore change the privacy-utility trade-off in ways
+that a static analysis does not see.
+
+\paragraph{Gossip removes the server and the model with it.} Decentralized learning has no single
+point of failure~\cite{lian2017dpsgd,lian2018adpsgd}, but also no global model, no committed round
+and no place to run a central checker. How fast the nodes agree depends on the spectral gap of the
+topology, so rings degrade as they grow; the nodes need membership and failure detection
+(SWIM~\cite{das2002swim}) to keep mixing with live neighbours; and secure aggregation and
+Byzantine-robust rules have no obvious home without a coordinator.
+
+\paragraph{Evaluations rarely break things on purpose.} Federated learning papers usually measure
+accuracy under data skew and, sometimes, under stragglers. Faults are seldom injected into the
+coordinator, and invariants such as ``no update counted twice'' or ``unmasking only after the
+survivor set is committed'' are not checked at all, so the safety claims rest on the design and
+not on evidence.
+
+\begin{table}[htbp]
+\centering\small
+\caption{What each approach gets right and what it lacks.}\label{tab:drawbacks}
+\begin{tabularx}{\linewidth}{@{}l Y Y@{}}
+\toprule
+Approach & Gets right & Lacks \\
+\midrule
+FedAvg and frameworks (Flower, FedML, PySyft) & simple, communication-efficient rounds; local data stays local & a replicated coordinator; a verifiable record of each round; fault injection \\
+FedProx, FedBuff & drift control under non-IID data; stragglers do not block rounds & any change to the single-coordinator failure model \\
+Raft, Paxos, GFS split & consistent replicated metadata; small control plane, bulk data plane & knowledge of rounds, deadlines, fencing of clients, deterministic aggregation \\
+Secure aggregation (Bonawitz, SecAgg+) & server learns only a sum; tolerates client dropouts & survival of a coordinator crash; individual updates for robust rules \\
+Robust aggregation (median, Krum, FLTrust, \dots) & bounded damage from a minority of liars & compatibility with secure aggregation; robustness on hard, non-IID data \\
+DP-FedAvg with RDP accounting & a formal privacy bound & noise sized for dropouts; large cohorts \\
+Gossip (D-PSGD, SWIM) & no single point of failure; no coordinator & a global model; a mixing speed independent of topology; Byzantine robustness \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+The pattern is that every mechanism is correct in isolation and is silent about the others. Our
+design (Section~\ref{sec:solution}) is an attempt to make them hold together, and to check that
+they do.

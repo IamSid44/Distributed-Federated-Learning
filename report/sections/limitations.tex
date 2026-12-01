@@ -1,48 +1,8 @@
-\section{Discussion}\label{sec:discussion}
+\section{Drawbacks and future work}\label{sec:discussion}
 
-\subsection{What worked}
-
-\paragraph{Determinism as a verification tool.} Deriving every random draw from (seed, client,
-round) and summing fixed-point encodings in client-id order turned three hard questions into hash
-comparisons: does deployment behave like emulation (E0, and E10 for an LLM adapter), does a new
-leader finish a round exactly as the old one would have (C3, and 30 of 30 plain-mode failovers
-bit-identical to the no-fault run), and does exact unlearning equal retraining (21 of 21 runs). The
-same property makes C3 a recomputation rather than a plausibility check.
-
-\paragraph{Consensus for the dangerous decision only.} The one decision secure aggregation cannot
-get wrong, which clients survived, is exactly the one committed through Raft before any unmask
-request (C9), and each client enforces the never-both rule locally (C7). Tensors stay out of the log:
-3.1\,kB of log per round against 30\,MB of data, so the replicated state machine never became the
-bottleneck and needed no snapshots.
-
-\paragraph{Breaking things on purpose.} The chaos engine found four liveness gaps that no unit test
-had found (Section~\ref{sec:eval-ws0}), and the code audit found bugs no run had triggered
-(Table~\ref{tab:audit}). Making failpoints committed \code{ChaosMark} entries made fault injection
-itself deterministic across machines and leaders.
-
-\subsection{Lessons}
-
-\begin{itemize}
-  \item \textbf{Safe is not live.} Every experiment kept safety, but liveness is a separate,
-    measurable property: $K=18$ of 20 stalls a run under stragglers (E4); SecAgg+ aborts most rounds
-    at 30\% dropout (E7); the missing pre-vote cost 7 avoidable leader changes in the integration
-    run; and C10 holds across runs only when timing faults do not change round membership.
-  \item \textbf{Grouping amplifies poisoning.} The privacy group size $g$ raises the effective
-    attacker fraction to $1-(1-f)^g$, and the measured poisoned fraction matched the formula within
-    2 points (E6).
-  \item \textbf{Robust rules degenerate with few inputs.} With 4 group means, median and trimmed mean
-    are the same function, and with 2 both are the mean; Krum tolerates no poisoned group at all.
-  \item \textbf{Robustness does not transfer from easy data.} Median and trimmed mean stop the
-    backdoor on MNIST and fail on CIFAR-10, and ALIE hurts robust rules more than plain FedAvg (E8).
-  \item \textbf{Distributed DP over-noises.} Noise sized for $K$ survivors is $\sqrt{\text{cohort}/K}$
-    too large when everyone survives, a visible accuracy cost (E9).
-  \item \textbf{Stragglers cost time even when accuracy is unchanged}, and asynchrony removes that
-    cost: FedBuff reached the same accuracy $10\times$ faster under faults (E11).
-  \item \textbf{Measure the schedule, not only the method.} A first E10 headline compared rules
-    after a fixed 50 rounds, when they had all over-trained; its ranking was the ranking of
-    over-training. With early stopping on a validation split the rules end within 0.05 perplexity of
-    each other, and bytes are what separates them.
-\end{itemize}
+This section states where the system stops: what did not match the plan, the limitations of the design,
+and the threats to the validity of the experiments. It ends with the work that would remove the limitations.
+What worked, and the lessons, are at the end of Section~\ref{sec:evaluation}.
 
 \subsection{What did not match the plan}
 Appendix~\ref{app:proposal} maps the proposal to the delivered system in full. In short: deployed
@@ -116,4 +76,29 @@ backdoor (E8).
   \item \textbf{Membership inference at chance.} The MIA results cannot show DP's protection because
     even the non-private models leak at chance level; the canary experiment (E12) is the only
     setting where membership is measurably exposed.
+\end{itemize}
+
+\subsection{Future work}\label{sec:future}
+
+Each item below removes one of the limitations above.
+\begin{itemize}
+  \item \textbf{Re-keying on takeover.} Let a new leader re-run key exchange when the old one died during
+    \code{KEYS}, instead of aborting the round. This would make the 10 of 40 SecAgg fault runs in E5 that
+    shift round ids bit-identical to the no-fault run, and could turn the 3 aborted rounds of the integration run
+    into commits, if their cohorts still reach the threshold.
+  \item \textbf{Raft pre-vote, snapshots and membership changes.} Pre-vote would remove the 7 avoidable leader
+    changes of the integration run; snapshots and membership changes would let the replica set grow, shrink and
+    be replaced, and bound the log of a long deployment.
+  \item \textbf{Malicious-server secure aggregation.} Add signatures on key advertisements and the consistency
+    check round of Bonawitz et~al., so that a lying server, not only a failing one, is detected.
+  \item \textbf{Client-side verifiable clipping under SecAgg.} Zero-knowledge norm proofs such as
+    RoFL~\cite{burkhalter2023rofl} would let the server check that an update was clipped without seeing it, which
+    removes the dependence on honest clients for both DP and robustness.
+  \item \textbf{Adaptive SecAgg+ thresholds.} Choose the degree $k$ and threshold $t$ from the observed dropout
+    rate, so that SecAgg+ keeps committing above the 10\% dropout where it now aborts (E7).
+  \item \textbf{Gossip with Byzantine robustness.} Robust mixing rules and secure aggregation have no home in
+    the decentralized setting of E14; combining them with SWIM membership is open.
+  \item \textbf{Larger-scale FedLoRA.} The deployed FedLoRA gate used 4 client processes on one GPU; running the
+    1.5B adapters through the control plane with more clients and domains would test the byte savings of E10 where
+    bandwidth, rather than a shared GPU, is the bottleneck.
 \end{itemize}

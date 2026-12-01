@@ -26,28 +26,32 @@ PyTorch for training, gRPC for transport, `cryptography` for X25519/AES-GCM/ChaC
 for the RDP accountant, Hugging Face for the base language model and text corpora. Citations are
 author–year.
 
-## Status of results (19 November 2026)
+## Status of results (1 December 2026)
 
 Every result below was measured on the merged code with the fixes of Section 5, on 18–19 November
-(GPU server and SLURM CPU cluster), with three seeds unless stated. **Final**: stands as written.
+(GPU server and SLURM CPU cluster), with three seeds unless stated. The MNIST specification runs
+(E1–E4, E6) and the gradient inversion were rerun on 1 December on the final code because their raw
+runs had not been archived. E1, E4 and E6 moved by at most 0.05 points; in E2 and E3 a few final-round
+values moved by up to 1.7 points where a single seed dips at the last round (inside the seed spread, the
+last-five-round averages agree); the inversion PSNRs moved by up to 5 dB. No conclusion changed. Every raw run is in `runs/_archive/` (and the private HF dataset). **Final**: stands as written.
 **Superseded**: measured, but replaced by a better-designed rerun (stated where it is
 discussed). Every command also takes `--dry-run` (and `--backend slurm` for the cluster).
 
 | Result | Figure / table | Status | Regenerate with |
 |---|---|---|---|
 | E0 emulation = deployment | `e0_modes.png`, `e0_summary.csv` | final (3 of 3 seeds bit-identical) | `python -m dfl.exp E0` |
-| E1–E4 on MNIST | `e1_accuracy.png`, `e2_weighting_fedprox.png`, `e3_local_epochs.png`, `e4_stragglers.png` | final (specification baseline; too easy, Section 3) | `python -m dfl.exp E1` (`E2`, `E3`, `E4`) |
+| E1–E4 on MNIST | `e1_accuracy.png`, `e2_weighting_fedprox.png`, `e3_local_epochs.png`, `e4_stragglers.png` | final, rerun 1 Dec (specification baseline; too easy, Section 3) | `python -m dfl.exp E1` (`E2`, `E3`, `E4`) |
 | E1–E4 on CIFAR-10, E1 on FEMNIST | `cifar_e1_*.png` …, `femnist_e1_*.png` | final | `python -m dfl.exp E1 --variant cifar` (`--variant femnist`; `E2`/`E3`/`E4 --variant cifar`) |
 | E5 failpoint matrix (80 fault runs) | `e5_failover.png`, `e5_summary.csv` | final | `python -m dfl.exp E5` |
 | E5 chaos scenarios, 200-round integration run | text | final (all checkers green) | `python -m dfl.exp E5 --variant chaos` (`--variant integration --backend slurm`) |
 | Integration run, systems view (round phases, fault costs, control vs data plane) | `sys_integration.png`, `sys_summary.csv`, `sys_faults.csv` | final | `python analysis/systems.py` |
 | WS0 gate (mixed scenario, twice) | text | final: C10 fails under partitions (Appendix A) | Appendix A |
-| Raft simulator, 10,000 seeds | text | final | `python -m dfl.exp RAFT` |
-| E6 on MNIST | `e6_group_size.png`, `e6_summary.csv` | final, but degenerate by construction (Section 7) | `python -m dfl.exp E6` |
+| Raft simulator, 10,000 seeds | text, `figures/raft_sim_summary.log` | final | `python -m dfl.exp RAFT` |
+| E6 on MNIST | `e6_group_size.png`, `e6_summary.csv` | final, rerun 1 Dec, but degenerate by construction (Section 7) | `python -m dfl.exp E6` |
 | E6 on CIFAR-10 (N = 100) | `cifar_e6_group_size.png`, `cifar_e6_summary.csv` | final | `python -m dfl.exp E6 --variant cifar` |
 | E7 classic vs SecAgg+ vs plain, n to 1000, and SecAgg+ abort rate | `e7_secagg_cost.png`, `e7_summary.csv` | final | `python -m dfl.exp E7 --variant large` |
 | E8 defense × attack, MNIST and CIFAR-10 | `e8_*`, `cifar_e8_*` | final (3 seeds, 378 runs each) | `python -m dfl.exp E8` (`--variant cifar`) |
-| E9 gradient inversion | `e9_inversion.png`, `e9_inversion.csv` | final | `python -m dfl.exp E9 --variant inversion` |
+| E9 gradient inversion | `e9_inversion.png`, `e9_inversion.csv` | final, rerun 1 Dec | `python -m dfl.exp E9 --variant inversion` |
 | E9 DP accuracy vs ε, threshold and shadow MIA | `e9_*`, `cifar_e9_*` (incl. `*_shadow.csv`) | final | `python -m dfl.exp E9` (`--variant cifar`, `--variant shadow`) |
 | E10 (a) 1.5B headline with early stopping | `e10hv_ppl.png`, `e10hv_comm.png`, `e10hv_summary.csv` | final | `python -m dfl.exp E10 --variant headline_es` |
 | E10 (a) Dolly-15k 0.5B sweep and 50-round 1.5B headline | `e10s_*.png`, `e10h_*.png` | superseded for perplexity (over-trains, Section 8); byte counts stand | `python -m dfl.exp E10 --variant sweep_0.5b` (`--variant headline_1.5b`) |
@@ -158,7 +162,7 @@ All on MNIST with the CNN of McMahan et al. (2017) (1.66M parameters), N = 5 cli
 local epochs, B = 32, η = 0.05, 50 rounds, 3 seeds. The dataset and model are our choice.
 
 **Caveat for all of E1–E4: MNIST is too easy for this setup.** Every split reaches 98–99%, and the
-largest gap to centralized training is 1.2 points (two-class), so most method differences sit inside
+largest gap to centralized training is 1.1 points (two-class), so most method differences sit inside
 the seed spread. With N = 5 and every client selected every round, non-IID effects are barely
 visible, and K never exercises partial participation (it only matters once clients drop out or
 straggle, E4). The "95% of centralized" target is met trivially by every split. We therefore reran
@@ -187,19 +191,19 @@ FEMNIST (natural writer split), where the effects are visible:
 The MNIST numbers below stay as the specification baseline.
 
 **E1: FedAvg against a centralized baseline, IID and non-IID** (![](../figures/e1_accuracy.png)).
-Centralized training reaches 99.30%. FedAvg matches it on IID data (99.27%) and loses little
-under moderate label skew (Dirichlet α = 1.0 / 0.5: 99.24 / 99.22%); the cost appears only at
-strong skew (α = 0.1: 98.96%, one seed 98.77%) and with two classes per client (98.14%). Bytes per
+Centralized training reaches 99.31%. FedAvg matches it on IID data (99.26%) and loses little
+under moderate label skew (Dirichlet α = 1.0 / 0.5: 99.25 / 99.20%); the cost appears only at
+strong skew (α = 0.1: 98.93%, one seed 98.67%) and with two classes per client (98.17%). Bytes per
 round are exactly 2 · P · 4 B · |S| = 66.5 MB, as predicted.
 
 **E2: sample weighting and FedProx** (![](../figures/e2_weighting_fedprox.png)). Under quantity
 skew, label skew (α = 0.1) and two-class splits, weighting by n_k vs uniform changes final
-accuracy by under 0.1 points. FedProx (Li et al. 2020) with μ = 0.01 matches FedAvg; μ = 0.1 is worse everywhere
-(−0.4 points under two-class skew) because it holds clients too close to a global model that is
+accuracy by under 0.1 points. FedProx (Li et al. 2020) with μ = 0.01 stays within 0.3 points of FedAvg over the last five rounds; μ = 0.1 is worse everywhere
+(−0.7 points under two-class skew) because it holds clients too close to a global model that is
 itself far from their optimum.
 
 **E3: local epochs trade computation for communication** (![](../figures/e3_local_epochs.png)).
-On IID data, reaching 99% takes 6 rounds (399 MB) at E = 1 but 2 rounds (133 MB) at E = 10:
+On IID data, reaching 99% takes 6.3 rounds (421 MB) at E = 1 but 2 rounds (133 MB) at E = 10:
 3× fewer bytes for 3× more computation. Under two-class skew more local epochs buy nothing:
 97% takes about 14 rounds whatever E is, and 98% is never reached, because local models drift
 apart (client drift) and the extra epochs are spent drifting.
@@ -484,12 +488,12 @@ robustness price (Section 7).
 
 | what the server sees | PSNR | SSIM |
 |---|---|---|
-| one client's update, 1 image | 32.8 dB | 0.94 |
-| one client's update, batch of 4 | 31.0 dB | 0.92 |
-| clipped + noise, m = 10⁻³ | 28.9 dB | 0.90 |
-| clipped + noise, m = 10⁻² | 17.2 dB | 0.62 |
-| one client's distributed-DP share (σ = 1, K = 14) | 10.3 dB | 0.01 |
-| SecAgg sum of 20 single-image updates | 25.6 dB | 0.84 |
+| one client's update, 1 image | 33.7 dB | 0.93 |
+| one client's update, batch of 4 | 36.2 dB | 0.93 |
+| clipped + noise, m = 10⁻³ | 29.7 dB | 0.89 |
+| clipped + noise, m = 10⁻² | 16.7 dB | 0.61 |
+| one client's distributed-DP share (σ = 1, K = 14) | 10.2 dB | 0.01 |
+| SecAgg sum of 20 single-image updates | 29.3 dB | 0.86 |
 
 Plain updates give the digit back almost exactly. A client's distributed-DP noise share destroys
 the reconstruction. The SecAgg row is a caveat worth stating plainly: at one SGD step from

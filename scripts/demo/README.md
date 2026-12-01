@@ -134,7 +134,7 @@ not started (`--dashboard` shows only the accuracy curves). The output is a comp
 poisoned groups, clean accuracy, ASR; plus the result check "robust rule cuts ASR at g=1" and "loses protection at the
 larger g". Reference result (E6, 20 rounds, 3 seeds): FedAvg ASR 99.98%, median g=1 1.5%, median g=5 99.9%.
 The post-run checkers C1-C9 do not apply (no deployment); the banner is green when the ASR pattern is reproduced.
-Short runs may not reproduce it: use at least the default 10 rounds. **This act was not run end to end** (see Validation).
+Short runs may not reproduce it: use at least the default 10 rounds.
 
 ## Act 4, deployed: Byzantine client processes, FedAvg vs grouped median (about 4-6 min)
 
@@ -196,22 +196,22 @@ switch. Ports in use or the browser not opening are not reasons: use the printed
 
 ## Timings (laptop, CPU clients, observed with the validation runs)
 
-| Act | Validated size | Wall time | Laptop profile estimate |
-|---|---|---|---|
-| 1 | 2 rounds, 4 clients | about 45 s | 1.5 min |
-| 2 | 4 rounds, 4 clients | 26 s of run plus 15 s start/stop | 1 min |
-| 3 | 3 rounds, 4 clients | 43 s run plus start/stop | 2 min |
-| 4 | not run | n/a | 2-4 min (estimate) |
-| 5 | 4 rounds, 4 clients | 70 s run (the partition dominates) | 3 min |
-| 4 deployed | not run | n/a | 4-6 min (estimate) |
-| 6 | not run | n/a | 3-5 min plus model load (estimate, GPU) |
+| Act | Recorded 1 Dec 2026 (laptop, CPU clients, current code) | Wall time incl. start/stop |
+|---|---|---|
+| 1 | green, emulation and deployment bit-identical | about 1 min |
+| 2 | green, leader killed in 4 phases, no round lost | about 1 min |
+| 3 | green, SecAgg+ with a dropout and a leader kill during unmasking | about 1.3 min |
+| 4 deployed | green, FedAvg ASR 99.8% vs grouped median | about 3 min (two runs) |
+| 5 | green, mixed chaos on 3 loopback hosts | about 1.5 min |
+| 6 | green (19 Nov backup; GPU) | 3-5 min plus model load |
 
 A round is 3 to 8 s here (`train.max_local_steps=40`, `small_cnn`, deadline 20 s); at cluster sizes the deadline of 20 s
 may need raising: `--extra round.deadline.fixed_s=60`.
 
 ## Validation status
 
-Act 1: pipeline validated; the first run exposed the thread-count effect above (hash mismatch, banner correctly red), and the
-fix was checked by re-running the emulation with 3 threads (same hash as the deployment); the full act was not repeated after the
-fix. Acts 2, 3, 5: run end to end at minimal size, all green. Act 4: logic checked against synthetic results and
-config validation only; the run itself was not executed (the launch was refused in this session).
+1 December 2026, on the final code: `demo.py prepare` (checkpoint, 98.3% test accuracy), then `demo.py record`
+for acts 1, 2, 3, 5 and `record act4 --deployed`: all five green (act 1 bit-identical between emulation and
+deployment), backups in `runs/_demo/backup/actN` (`backup.json` holds the date and run id). Act 6 (FedLoRA, GPU)
+was recorded green on 19 November. The two-laptop LAN flow (`dfl.deploy.lan`, with the live dashboard on machine A)
+was rehearsed on loopback hosts the same day: every checker green. See `DEMO_GUIDE.md` for the full runbook.

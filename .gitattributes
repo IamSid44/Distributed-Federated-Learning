@@ -1,0 +1,5 @@
+# Shell scripts run on Linux (SLURM, servers): always LF, whatever core.autocrlf says.
+*.sh text eol=lf
+*.sbatch text eol=lf
+Makefile text eol=lf
+deploy/docker/Dockerfile text eol=lf

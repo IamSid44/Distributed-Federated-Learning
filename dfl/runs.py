@@ -11,7 +11,7 @@ from typing import Any
 import yaml
 
 from dfl.config import config_hash
-from dfl.obs import emit
+from dfl.obs import emit, wandb_sink
 
 RUNS_ROOT = Path(__file__).resolve().parents[1] / "runs"
 
@@ -56,12 +56,18 @@ class Run:
         }
         self._metrics = (self.dir / "metrics.jsonl").open("a", encoding="utf-8")
         self._rows: list[dict[str, Any]] = []
+        # Optional W&B mirror (DFL_WANDB=1), only when this process owns the run: replicas that attach
+        # to a shared run_dir are synced afterwards with `python -m dfl.obs.wandb_sink`.
+        self._wandb = (wandb_sink.Sink(self.run_id, cfg, self.meta)
+                       if run_dir is None and wandb_sink.enabled() else None)
 
     def log(self, row: dict[str, Any]) -> None:
         self._rows.append(row)
         self._metrics.write(json.dumps(row) + "\n")
         self._metrics.flush()
         emit.emit("metrics", **{"run_id": self.run_id, **row})  # live copy; metrics.jsonl stays the truth
+        if self._wandb is not None:
+            self._wandb.log(row)
 
     def write_json(self, name: str, obj: Any) -> None:
         (self.dir / name).write_text(json.dumps(obj, indent=1))
@@ -71,6 +77,9 @@ class Run:
         self.meta["finished"] = time.time()
         self.write_json("meta.json", self.meta)
         self._metrics.close()
+        if self._wandb is not None:
+            self._wandb.finish(self.meta)
+            self._wandb = None
         # Read back the whole file: with replicated coordinators, rows come from several leaders.
         lines = (self.dir / "metrics.jsonl").read_text(encoding="utf-8").splitlines()
         rows = [json.loads(x) for x in lines if x.strip()]

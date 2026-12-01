@@ -1,4 +1,11 @@
-\section{System design}\label{sec:design}
+\section{How it works: design and implementation}\label{sec:design}
+
+This section describes the system. It starts with the system model and the architecture, follows a
+round through its lifecycle, the client pipeline and the aggregation pipeline, and then goes into
+the protocols that make each guarantee hold: fencing and failover, Raft, secure aggregation inside
+Raft, privacy and robustness together, differential privacy, the extensions and the invariant
+checkers. A complexity analysis follows, and the last subsection describes the implementation: the
+codebase, the deployment, the chaos engine, the Raft simulator and the correctness audit.
 
 \subsection{System model}\label{sec:sysmodel}
 
@@ -45,37 +52,13 @@ accepted, and when the other node restarts it re-replicates the blobs it is miss
 
 \begin{figure}[htbp]
 \centering
-\begin{tikzpicture}[font=\small,>=Stealth,
-  box/.style={draw,rounded corners=2pt,minimum width=2.3cm,minimum height=0.75cm,align=center},
-  lbl/.style={font=\scriptsize,align=center}]
-  % clients
-  \node[box] (c1) at (0,1.6) {client 1};
-  \node[box] (c2) at (0,0.6) {client 2};
-  \node (cd) at (0,-0.15) {$\vdots$};
-  \node[box] (cn) at (0,-1.0) {client $N$};
-  \node[draw,dashed,rounded corners,fit=(c1)(cn),inner sep=6pt,label={[lbl]above:clients (train, clip, mask)}] (C) {};
-  % control plane
-  \node[box,fill=blue!8] (L) at (9.0,1.6) {replica 1 (leader)};
-  \node[box] (F1) at (7.4,-0.2) {replica 2};
-  \node[box] (F2) at (10.6,-0.2) {replica 3};
-  \draw[<->] (L) -- node[lbl,left]{AppendEntries} (F1);
-  \draw[<->] (L) -- (F2);
-  \node[draw,rounded corners,fit=(L)(F1)(F2),inner sep=6pt,
-        label={[lbl,anchor=south west]north west:control plane: Raft log of round commands and blob hashes}] (CP) {};
-  % data plane
-  \node[box,fill=green!8] (B1) at (7.4,-3.4) {blob node A};
-  \node[box,fill=green!8] (B2) at (10.6,-3.4) {blob node B};
-  \draw[<->] (B1) -- (B2);
-  \node[draw,rounded corners,fit=(B1)(B2),inner sep=6pt,
-        label={[lbl]below:data plane: tensors keyed by SHA-256, 1\,MB chunks, two replicas}] (DP) {};
-  % flows
-  \draw[->,thick] (c1.east) -- node[lbl,below,pos=0.45]{Join, Heartbeat, SubmitUpdate(hash),\\SecAgg messages, all fenced} (L.west);
-  \draw[<->,thick,green!40!black] (cn.east) -- node[lbl,below,sloped]{put update, get model} (B1.west);
-  \draw[<->,thick,dashed,green!40!black] (CP.south) -- node[lbl,right]{get inputs,\\put aggregate} (DP.north);
-\end{tikzpicture}
-\caption{Architecture. Only metadata and hashes go through consensus; tensors go to the blob
-store, whose two nodes replicate each other and re-sync by anti-entropy. In deployment every arrow
-is a TCP connection that passes through the chaos proxy of its source node (Section~\ref{sec:impl-chaos}).}\label{fig:arch}
+\includegraphics[width=\linewidth]{diagrams/arch_macro.pdf}
+\caption{Architecture. Clients train, clip and mask locally; only metadata and hashes go through the
+three-replica Raft control plane (about 3.1\,kB of log per round), while tensors (about 30\,MB per
+round) go to the blob store, whose two nodes replicate each other and re-sync by anti-entropy. In
+deployment every arrow is a TCP connection that passes through the chaos proxy of its source node
+(Section~\ref{sec:impl-chaos}); the platform strip lists the chaos engine, the checkers C1--C10, the
+live dashboard and the run registry.}\label{fig:arch}
 \end{figure}
 
 \subsection{The round as a replicated state machine}\label{sec:lifecycle}
@@ -100,37 +83,14 @@ point of this lifecycle (Section~\ref{sec:eval-ft}).
 
 \begin{figure}[htbp]
 \centering
-\begin{tikzpicture}[font=\small,>=Stealth,scale=0.93,transform shape,
-  st/.style={draw,rounded corners=2pt,minimum height=0.8cm,inner xsep=5pt,align=center,fill=white},
-  rep/.style={st,fill=blue!8},
-  lbl/.style={font=\scriptsize,align=center}]
-  \node[st]  (O)  at (0,0)       {\fpm{1} open \fpm{2}};
-  \node[rep] (K)  at (2.9,0)     {KEYS \fpm{3}};
-  \node[st]  (S)  at (5.5,0)     {shares};
-  \node[rep] (C)  at (9.4,0)     {COLLECTING \fpm{4}\,\fpm{5}};
-  \node[rep] (SV) at (9.4,-1.6)  {SURVIVORS};
-  \node[st]  (U)  at (9.4,-3.2)  {unmasking \fpm{6}};
-  \node[rep] (A)  at (4.6,-3.2)  {AGGREGATED \fpm{7}};
-  \node[rep] (CM) at (-0.2,-3.2) {COMMITTED \fpm{8}};
-  \draw[<-] (O.west) -- ++(-1.6,0) node[lbl,above,pos=0.6]{OpenRound};
-  \draw[->] (O) -- node[lbl,above]{SecAgg} (K);
-  \draw[->] (K) -- node[lbl,above]{keys\\advertised} (S);
-  \draw[->] (S) -- node[lbl,above]{Keys-\\Committed} (C);
-  \draw[->] (O.north) to[bend left=14] node[lbl,above]{plain} (C.north);
-  \draw[->] ([xshift=-3mm]C.north east) to[out=70,in=0,looseness=2.5] node[lbl,right,pos=0.7]{UpdateAccepted,\\DeadlineExtended} ([yshift=1mm]C.east);
-  \draw[->] (C) -- node[lbl,right]{SurvivorsCommitted (per group)} (SV);
-  \draw[->] (SV) -- node[lbl,right]{unmask requests} (U);
-  \draw[->] (U) -- node[lbl,above]{Aggregated} (A);
-  \draw[->] (C.south west) -- node[lbl,above,sloped]{plain: Aggregated} (A.north);
-  \draw[->] (A) -- node[lbl,above]{Committed} (CM);
-\end{tikzpicture}
+\includegraphics[width=\linewidth]{diagrams/round_lifecycle.pdf}
 \caption{Round lifecycle. Shaded boxes are replicated phases, entered only by applying a committed
-log command (edge labels); white boxes are leader-driven steps. Any phase can be left by
-\code{Aborted} (fewer than $K$ inputs, a SecAgg group below threshold, or a takeover during key
-exchange). Red markers are the eight leader failpoints of E5: \fpm{1}~\code{before\_open},
-\fpm{2}~\code{after\_open}, \fpm{3}~\code{keys}, \fpm{4}~\code{collecting},
-\fpm{5}~\code{after\_deadline}, \fpm{6}~\code{unmasking}, \fpm{7}~\code{after\_aggregated},
-\fpm{8}~\code{after\_committed}; \fpm{3} and \fpm{6} exist only in SecAgg rounds.}\label{fig:lifecycle}
+log command (edge labels); dashed boxes are leader-driven steps. \code{Aborted} can end any open
+phase (fewer than $K$ inputs, a SecAgg group below threshold, a takeover during key exchange, a
+non-finite update). The numbered red markers are the eight leader failpoints of E5: 1~\code{before\_open},
+2~\code{after\_open}, 3~\code{keys}, 4~\code{collecting}, 5~\code{after\_deadline},
+6~\code{unmasking}, 7~\code{after\_aggregated}, 8~\code{after\_committed}; 3 and 6 exist only in
+SecAgg rounds. The green path is the plain-FedAvg skip path.}\label{fig:lifecycle}
 \end{figure}
 
 \paragraph{Round policy.} The leader opens round $t$ with a cohort $\Sel$, a minimum participation
@@ -141,6 +101,56 @@ still fewer than $K$, the round is aborted and reopened under a new round id. Up
 after the close are rejected as late, so a straggler holds its round to the deadline and is then
 discarded. The adaptive-deadline history (arrival times and round open times) is logged and replayed
 by a new leader (fix B6).
+
+\subsection{Client update pipeline and determinism}\label{sec:determinism}
+
+Each client applies a fixed pipeline (Figure~\ref{fig:clientpipe}): train $\to$ clip $\to$ weight
+$\to$ noise $\to$ quantize $\to$ mask $\to$ upload. Weighting comes \emph{after} clipping (a
+deliberate change to the original plan): clipping bounds the raw delta, and a weight $\le 1$ can
+then only shrink a client's influence, which keeps the DP sensitivity at $C$. The pipeline is a
+list of \code{Transform} plugins, so the same stages run in emulation and in deployment, and a
+configuration switches stages on or off (noise for DP, quantization and masking for secure
+aggregation, compression for plain mode).
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{diagrams/client_pipeline.pdf}
+\caption{One client's update path: shard, local training (optionally with the FedProx term),
+clipping, weighting, the distributed-DP noise share, fixed-point quantization, the SecAgg mask
+modulo $2^{32}$, and the upload to the blob store, each stage with its equation.}\label{fig:clientpipe}
+\end{figure}
+
+All randomness derives from one root seed via \code{derive\_seed(root, *keys)} (NumPy
+\code{SeedSequence}), keyed by client and round, never by arrival order or process. FedAvg sums
+fixed-point int64 encodings (24 fractional bits) in client-id order, so the aggregate does not
+depend on arrival order, machine, or which leader computed it. This is what makes C3 (recompute an
+aggregate bit for bit) and C10 (same config and seed, same model) checkable, and what lets exact
+unlearning reproduce a full retrain bit for bit (E12).
+
+\subsection{Aggregation pipeline}\label{sec:aggpipe}
+
+Figure~\ref{fig:aggpipe} shows the server side. Within one group (or the whole cohort), part~A, the
+server fetches the masked uploads from the blob store in client-id order and sums them modulo
+$2^{32}$; the pairwise masks of surviving clients cancel inside the survivor set $S$. The leftovers
+are then removed: each survivor's self-mask, and the pairwise masks of every dropout in $D$, which the
+server regenerates from the Shamir-reconstructed key, but only after \code{SurvivorsCommitted}$(S,D)$
+is in the log (Section~\ref{sec:secagg}). The integer sum is decoded once from fixed point, and the
+weights, which ride in an extra coordinate, give the weighted mean of Eq.~\eqref{eq:fedavg}. Plain
+FedAvg skips the two masking steps and sums the fixed-point updates directly. With grouping, part~B,
+this runs once per group of $g$ clients, and a robust rule (median, trimmed mean, Krum, Multi-Krum)
+runs across the group means (Section~\ref{sec:groups}). The bottom strip is what makes the result
+checkable: every step is a deterministic function of the logged inputs, so a new leader, or checker C3,
+recomputes the bytes that \code{Aggregated} committed.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{diagrams/aggregation_pipeline.pdf}
+\caption{Server-side aggregation. A: secure aggregation and FedAvg within a group (sum modulo
+$2^{32}$, removal of leftover masks after the survivor commit, fixed-point decode, weighted mean).
+B: SecAgg inside groups of $g$ and a robust rule across the group means; one poisoned group (red)
+poisons its whole mean, with probability $1-(1-f)^g$ per group. Bottom: deterministic aggregation,
+recomputed bit for bit from the logged inputs (C3).}\label{fig:aggpipe}
+\end{figure}
 
 \subsection{Fencing, idempotency and failover}\label{sec:fencing}
 
@@ -164,19 +174,24 @@ any open stream and re-join the current leader. The round driver is cancelled th
 the leader down. These three liveness rules were all found by chaos runs
 (Section~\ref{sec:eval-ws0}).
 
-\subsection{Client pipeline and determinism}\label{sec:determinism}
+Figure~\ref{fig:failover} follows one failover through time: a leader killed at the
+\code{collecting} failpoint, the election of a new leader, the clients' re-join, the fenced rejection
+of a stale-term submission, the resubmission under the new term, and the deterministic aggregate. In
+the measurements of E5 it takes 1.1--1.7\,s to a new leader and 1.7--6.2\,s to the next commit
+(Section~\ref{sec:eval-e5}).
 
-Each client applies a fixed pipeline: train $\to$ clip $\to$ weight $\to$ noise $\to$ quantize $\to$
-mask $\to$ upload. Weighting comes \emph{after} clipping (a deliberate change to the original plan):
-clipping bounds the raw delta, and a weight $\le 1$ can then only shrink a client's influence, which
-keeps the DP sensitivity at $C$.
+\begin{figure}[p]
+\centering
+\includegraphics[width=0.94\linewidth,trim=0 939bp 0 0,clip]{diagrams/seq_failover.pdf}
+\caption{Leader crash in a \code{COLLECTING} round (part 1 of 2): normal operation, the failpoint, the election of a new leader and the clients finding it. The diagram is a vector graphic; zoom in to read the labels.}\label{fig:failover}
+\end{figure}
 
-All randomness derives from one root seed via \code{derive\_seed(root, *keys)} (NumPy
-\code{SeedSequence}), keyed by client and round, never by arrival order or process. FedAvg sums
-fixed-point int64 encodings (24 fractional bits) in client-id order, so the aggregate does not
-depend on arrival order, machine, or which leader computed it. This is what makes C3 (recompute an
-aggregate bit for bit) and C10 (same config and seed, same model) checkable, and what lets exact
-unlearning reproduce a full retrain bit for bit (E12).
+\begin{figure}[tbp]
+\ContinuedFloat
+\centering
+\includegraphics[width=\linewidth,trim=0 0 0 1363bp,clip]{diagrams/seq_failover.pdf}
+\caption{(continued, part 2 of 2) The new leader resumes the round from the log: \code{REJECTED\_STALE\_TERM} fencing and resubmission under the new term, \code{DUPLICATE} for an accept that survived, and the deterministic aggregate.}
+\end{figure}
 
 \subsection{Raft}\label{sec:raft}
 
@@ -192,6 +207,20 @@ and its reply to the leader's next heartbeat carries that term, which makes the 
 Pre-vote~\cite{ongaro2014thesis} would prevent this; it is a liveness cost, never a safety one, and
 the integration run measures it (Section~\ref{sec:eval-integration}). Snapshots, membership changes
 and pre-vote are out of scope. The deployment uses a 1--2\,s election timeout.
+
+\paragraph{What the log carries.} Figure~\ref{fig:logblob} contrasts the two planes of
+Section~\ref{sec:arch}. The log holds hashes and decisions (\code{OpenRound}, \code{UpdateAccepted},
+\code{SurvivorsCommitted}, \code{Aggregated}, \code{Committed}, \dots), about 3.1\,kB per round in the
+200-round integration run, against 30\,MB of tensors per round in the blob store; client--coordinator
+control traffic is 0.23\% of the data (Table~\ref{tab:sys}). That ratio is why a replica can keep its
+entire log and why Raft snapshots were never needed.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=0.8\linewidth]{diagrams/raft_log_vs_blob.pdf}
+\caption{What the Raft log carries (hashes and decisions, 3.1\,kB per round) against what the blob
+store carries (tensors, 30\,MB per round), measured in the 200-round integration run.}\label{fig:logblob}
+\end{figure}
 
 \subsection{Secure aggregation inside Raft}\label{sec:secagg}
 
@@ -228,6 +257,26 @@ proceed if the neighbours the leader names differ (\code{check\_graph}). Before 
 request the leader checks that the committed survivor set can rebuild every needed secret (the
 neighbourhood of each survivor, itself included, and the neighbours of each dropped client contain
 at least $t$ survivors); a group that fails the check aborts without asking for any shares.
+
+Figure~\ref{fig:seqsecagg} shows one round end to end. Two points of the sequence are the ones that
+consensus protects. The leader relays encrypted share bundles it cannot read, and delivers them only
+after \code{KeysCommitted} is committed, so every client masks against exactly the committed key
+holders $U_2$. And \code{SurvivorsCommitted}$(S,D)$ is committed after the deadline and before the
+first \code{UnmaskRequest}, so the dropout set that a successor leader reads from the log is the one
+the clients' never-both rule (C7) is enforced against.
+
+\begin{figure}[p]
+\centering
+\includegraphics[width=0.94\linewidth,trim=0 1007bp 0 0,clip]{diagrams/seq_secagg.pdf}
+\caption{One SecAgg / SecAgg+ round behind a Raft-replicated leader (part 1 of 2): key advertisement, share exchange with \code{KeysCommitted} before delivery, and masked input through the blob store; the side notes give the SecAgg+ neighbour restrictions. The diagram is a vector graphic; zoom in to read the labels.}\label{fig:seqsecagg}
+\end{figure}
+
+\begin{figure}[tbp]
+\ContinuedFloat
+\centering
+\includegraphics[width=\linewidth,trim=0 0 0 1432bp,clip]{diagrams/seq_secagg.pdf}
+\caption{(continued, part 2 of 2) \code{SurvivorsCommitted} before any unmask request, the never-both reveal rule, and the aggregate committed through Raft.}
+\end{figure}
 
 \subsection{Privacy and robustness together}\label{sec:groups}
 
@@ -308,7 +357,25 @@ clients, and clients may use different ranks. \emph{Full fine-tuning} is the byt
 \paragraph{Gossip.} With no coordinator at all, D-PSGD and AD-PSGD run over ring, torus,
 random-regular, exponential and complete topologies with Metropolis weights, and SWIM provides
 membership and failure detection; dead neighbours are either kept (mixing their stale model) or
-dropped after a timeout.
+dropped after a timeout. Figure~\ref{fig:gossiptopo} shows the five topologies at $n=16$ with their
+degree and spectral gap, built with \code{dfl/gossip/topology.py}; the gap of the mixing matrix is
+what governs consensus speed (E14). Figure~\ref{fig:swimproto} shows the SWIM failure detector: a
+direct ping, indirect pings through other members when it fails, suspicion, and then either a refutation
+by the suspect or confirmation of death; the measured detection time is in E14.
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{diagrams/gossip_topologies.pdf}
+\caption{Gossip topologies at $n=16$ (ring, torus, random 4-regular, exponential, complete) with
+degree and spectral gap, and the gap against $n$.}\label{fig:gossiptopo}
+\end{figure}
+
+\begin{figure}[p]
+\centering
+\includegraphics[height=0.82\textheight,keepaspectratio]{diagrams/swim_protocol.pdf}
+\caption{The SWIM protocol: ping, ping-req, suspect, then refute or confirm dead, with the measured
+detection time.}\label{fig:swimproto}
+\end{figure}
 
 \subsection{Invariant checkers}\label{sec:checkers}
 
@@ -339,3 +406,57 @@ C10 & same config and seed $\Rightarrow$ same final model & across runs \\
 \bottomrule
 \end{tabularx}
 \end{table}
+
+
+\subsection{Complexity analysis}\label{sec:complexity}
+
+We state the cost of each mechanism per round, in the notation of the report: $P$ parameters of
+$b$ bytes, a cohort $S$, a secure-aggregation group of $n$ clients with masked vectors of length $d$,
+a SecAgg+ degree $k=2\lceil\log_2 n\rceil$, and a gossip degree $\deg$. Table~\ref{tab:complexity}
+puts the asymptotic cost next to what we measured; the measurements are in Section~\ref{sec:evaluation}.
+
+\begin{table}[htbp]
+\centering\small
+\caption{Per-round cost of each mechanism, asymptotic and measured.}\label{tab:complexity}
+\begin{tabularx}{\linewidth}{@{}l Y Y@{}}
+\toprule
+Mechanism & Cost & Measured \\
+\midrule
+Raft log & $O(|S|)$ small entries per round (one \code{UpdateAccepted} per accepted client, plus a constant number of round commands per group); independent of $P$ & 3.1\,kB per round (627\,kB for 200 rounds) \\
+Data plane & $2\cdot P\cdot b\cdot|S|$ bytes through the blob store & 30\,MB per round; control traffic 68\,kB per round, 0.23\% of the data \\
+Classic SecAgg, per client & communication $O(n+d)$; computation grows linearly in $n$ for fixed $d$ (one mask per peer) & log-log slope against $n$: 1.04 (CPU), 1.02 (traffic) \\
+Classic SecAgg, server & $O(n^2)$ work under dropouts: every dropout's key is reconstructed and its masks regenerated against the survivors & 3.2\,s at $n=200$; 4.9\,s at 20\% dropout \\
+SecAgg+, per client & communication $O(\log n+d)$, computation grows with $k=O(\log n)$ & slope 0.20 (CPU), 0.19 (traffic) \\
+SecAgg+, server & $O(n\log n)$ mask regenerations at worst, since each dropout has $k$ neighbours & 0.055\,s at $n=200$, 0.30\,s at $n=1000$; 0.18\,s at $n=200$, 20\% dropout \\
+Robust rules over $n$ inputs of length $d$ & median, trimmed mean: $O(n\,d\log n)$ by sorting each coordinate ($O(n\,d)$ with selection); Krum, Multi-Krum: $O(n^2d)$ for the pairwise distances; here $n$ is the number of clients, or of group means under SecAgg & not measured separately \\
+Gossip, per node per step & $O(\deg\cdot P)$ bytes: ring 2, torus 4, exponential $O(\log n)$, complete $n-1$ neighbours & exponential graph: $17\times$ fewer messages and bytes per node than complete at $n=256$ \\
+SWIM, per member & $O(1)$ messages per protocol period; detection time independent of group size & 2 messages per second at a 1\,s period; 4.5--5.3\,s detection with a 3\,s suspicion timeout, 16 to 256 members \\
+Raft election & bounded by the election timeout (1--2\,s) plus a vote round trip; independent of $P$ & 1.1--1.7\,s to a new leader (E5); 1.1--1.6\,s in the integration run \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+\paragraph{Control against data.} The point of the control/data split is visible in the first two rows.
+Consensus work per round grows with the number of accepted clients and not with the model, so a
+language-model adapter or a CNN costs the log the same few kilobytes; the bytes grow with $P$ and
+$|S|$ and go through the blob store, which needs no consensus. The 0.23\% figure is the
+client--coordinator control traffic relative to the tensor traffic of the same round.
+
+\paragraph{Secure aggregation.} Both protocols move the same masked vector of $d$ coordinates per client
+(400\,kB for $d=10^5$ in E7); what differs is the protocol overhead around it. Classic SecAgg's
+per-client overhead is linear in $n$ because every client talks to every other, and its server cost is
+quadratic once clients drop out, because each dropped client's mask against every survivor must be
+regenerated. SecAgg+ replaces ``every other client'' by $k$ neighbours, so both costs fall to
+logarithmic factors; the price is not complexity but liveness: a neighbourhood with fewer than $t$ survivors
+cannot be unmasked (Table~\ref{tab:e7abort}).
+
+\paragraph{Gossip and membership.} Gossip spends $O(\deg\cdot P)$ bytes per node per step, so the
+topology trades bandwidth for mixing speed: the complete graph mixes best and costs most, the ring costs
+least and mixes worst, and the exponential graph with logarithmic degree is the sweet spot of E14.
+SWIM keeps the cost of failure detection constant per member whatever the group size, which is why its
+detection time does not grow with $N$.
+
+\paragraph{Failover.} Election time depends on the configured timeout, not on the state to
+recover: the log is small and the round state is rebuilt from it, so a new leader is ready in about one
+election timeout (1.1--1.7\,s measured) and the next commit follows within 1.7--6.2\,s, the longer figures
+being cases where the new leader first waits for the clients to re-join (Section~\ref{sec:eval-e5}).

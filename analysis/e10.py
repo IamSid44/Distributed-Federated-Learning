@@ -294,7 +294,8 @@ def deployed(name: str = "e10dep", evaluate: bool = True) -> list[dict]:
         meta = json.loads((d / "meta.json").read_text())
         seed = int(cfg["seed"])
         twin = twins.get(seed)
-        res = {"run_id": meta["run_id"], "seed": seed, "committed": meta.get("committed"), "term": meta.get("term"),
+        res = {"run_id": d.name,  # a merged deployment's meta says "run"
+               "seed": seed, "committed": meta.get("committed"), "term": meta.get("term"),
                "adapter_sha256": meta.get("final_model_sha256"),
                "emulation_adapter_sha256": twin["adapter_sha256"] if twin else None}
         res["identical_to_emulation"] = twin is not None and twin["adapter_sha256"] == res["adapter_sha256"]

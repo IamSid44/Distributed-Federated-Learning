@@ -141,6 +141,10 @@ select { font: inherit; font-size: 14px; background: var(--panel); color: var(--
     <div class="legend" id="acclegend"></div>
     <div class="charts"><div id="acc_round"></div><div id="acc_time"></div></div></section>
   <section class="c5"><h2>Submissions <span class="note">all rounds</span></h2><div id="subs"></div></section>
+  <section class="c7"><h2>Communication <span class="note" id="commnote"></span></h2>
+    <div class="legend" id="commlegend"></div>
+    <div class="charts"><div id="comm_round"></div><div id="comm_cum"></div></div></section>
+  <section class="c5"><h2>Test loss <span class="note" id="lossnote"></span></h2><div id="loss_round"></div></section>
   <section class="c7"><h2>Checkers <span class="sumline" id="checksum"></span></h2><div class="checks" id="checks"></div></section>
   <section class="c5"><h2>Recent events <select id="evfilter"><option value="">all streams</option></select></h2><div class="log" id="log"></div></section>
 </main>
@@ -226,6 +230,8 @@ function renderTiles() {
     ["Raft term", c.term ?? 0], ["Commit index", c.commit_index ?? 0], ["Elections", c.elections ?? 0],
     ["Faults active", (c.faults_active || []).length], ["Events", c.events ?? 0],
   ];
+  const cr = commRounds(), lastC = cr[cr.length - 1];
+  if (lastC) tiles.splice(3, 0, ["Traffic", fmtB(lastC.total)]);
   if (c.attack) {
     const asr = [...(S.accuracy || [])].reverse().find((p) => p.asr != null);
     tiles.splice(3, 0, ["Backdoor ASR", `<span class="byznote">${asr ? pct(asr.asr) : "-"}</span> <small>${(c.attack.malicious || []).length} attackers</small>`]);
@@ -395,6 +401,73 @@ function renderAccuracy() {
     (atk ? '<span><i style="background:transparent;border-left:2px dashed var(--byz)"></i>attack starts</span>' : "") : "";
 }
 
+/* ------------------------------------------------------------ communication and loss */
+const fmtB = (b) => { if (b == null) return "-"; const u = ["B", "kB", "MB", "GB", "TB"]; let i = 0; b = Number(b);
+  while (Math.abs(b) >= 1000 && i < u.length - 1) { b /= 1000; i++; } return b.toFixed(b < 10 && i ? 2 : b < 100 && i ? 1 : 0) + " " + u[i]; };
+function axes(W, H, l, r, t, b, x0, x1, y0, y1, xfmt, yfmt, xlabel, intX) {
+  const X = (v) => l + ((v - x0) / (x1 - x0 || 1)) * (W - l - r), Y = (v) => t + (1 - (v - y0) / (y1 - y0 || 1)) * (H - t - b);
+  let g = "";
+  for (let i = 0; i <= 4; i++) { const v = y0 + ((y1 - y0) * i) / 4, y = Y(v); g += `<line class="grid" x1="${l}" x2="${W - r}" y1="${y}" y2="${y}"/><text x="${l - 6}" y="${y + 4}" text-anchor="end">${yfmt(v)}</text>`; }
+  const nx = intX ? Math.max(1, Math.min(4, Math.round(x1 - x0))) : 4;
+  for (let i = 0; i <= nx; i++) { const v = x0 + ((x1 - x0) * i) / nx; g += `<text x="${X(v)}" y="${H - 14}" text-anchor="${i === nx ? "end" : i ? "middle" : "start"}">${xfmt(v)}</text>`; }
+  g += `<text x="${(l + W - r) / 2}" y="${H - 1}" text-anchor="middle">${esc(xlabel)}</text>`;
+  return { X, Y, g };
+}
+// y from 0 (or the data minimum when `tight`) to the max; one or more named series of {x, y, tip}.
+function seriesChart(el, series, opts) {
+  const W = Math.max(el.clientWidth, 260), H = 220, l = 64, r = 14, t = 14, b = 34;
+  const all = series.flatMap((s) => s.pts);
+  if (!all.length) { el.innerHTML = `<div class="empty">${esc(opts.empty)}</div>`; return; }
+  let x0 = Math.min(...all.map((p) => p.x)), x1 = Math.max(...all.map((p) => p.x)); if (x1 === x0) x1 = x0 + 1;
+  let y1 = Math.max(...all.map((p) => p.y)), y0 = opts.tight ? Math.min(...all.map((p) => p.y)) : 0;
+  const pad = (y1 - y0) * 0.08 || Math.abs(y1) * 0.1 || 1; y1 += pad; if (opts.tight) y0 = Math.max(0, y0 - pad);
+  const { X, Y, g: ax } = axes(W, H, l, r, t, b, x0, x1, y0, y1, opts.xfmt, opts.yfmt, opts.xlabel, true);
+  let g = ax;
+  for (const s of series) {
+    if (!s.pts.length) continue;
+    if (s.bars) {
+      const n = Math.max(1, x1 - x0 + 1), bw = Math.max(2, ((W - l - r) / n) * 0.8 / (s.of || 1));
+      g += s.pts.map((p) => `<rect x="${X(p.x) - ((s.of || 1) * bw) / 2 + (s.idx || 0) * bw}" y="${Y(p.y)}" width="${bw}" height="${Math.max(0, Y(y0) - Y(p.y))}" fill="var(${s.color})"${tipAttr(p.tip)}/>`).join("");
+    } else {
+      g += `<polyline fill="none" stroke="var(${s.color})" stroke-width="3" stroke-linejoin="round" points="${s.pts.map((p) => X(p.x).toFixed(1) + "," + Y(p.y).toFixed(1)).join(" ")}"/>`;
+      if (s.pts.length <= 80) g += s.pts.map((p) => `<circle cx="${X(p.x)}" cy="${Y(p.y)}" r="3.5" fill="var(${s.color})"${tipAttr(p.tip)}/>`).join("");
+    }
+  }
+  el.innerHTML = `<svg viewBox="0 0 ${W} ${H}" width="${W}" height="${H}" role="img" aria-label="${esc(opts.label)}">${g}</svg>`;
+}
+const COMM = [["bytes_up", "uplink (updates)", "--accent"], ["bytes_down", "downlink (model)", "--ph-committed"],
+  ["ctrl_bytes", "control (gRPC + Raft msgs)", "--warn"]];
+// Rounds with traffic counters, each with `total`: the running sum of every round's uplink + downlink + control
+// bytes. The coordinator's own cum_bytes restarts with each new leader, so it is not used for the total.
+function commRounds() {
+  const rs = Object.values(S.rounds || {}).filter((r) => r.bytes_up != null || r.bytes_down != null)
+    .sort((a, b) => a.round_id - b.round_id);
+  let acc = 0;
+  return rs.map((r) => ({ ...r, total: (acc += (r.bytes_up || 0) + (r.bytes_down || 0) + (r.ctrl_bytes || 0)) }));
+}
+function renderComm() {
+  const rs = commRounds(), last = rs[rs.length - 1];
+  const tip = (r) => `round ${r.round_id}\n` + COMM.map(([k, n]) => `${n}: ${fmtB(r[k])}`).join("\n") + `\ncumulative ${fmtB(r.total)}`;
+  const bars = rs.length <= 40;  // grouped bars for short runs, lines once there are too many rounds for bars
+  seriesChart($("comm_round"), COMM.map(([k, , c], i) => ({ color: c, bars, idx: i, of: COMM.length,
+    pts: rs.filter((r) => r[k] != null).map((r) => ({ x: r.round_id, y: r[k], tip: tip(r) })) })),
+  { xfmt: (v) => String(Math.round(v)), yfmt: fmtB, xlabel: "round: bytes per round", label: "Bytes per round", empty: "no traffic counted yet (deployed runs only)" });
+  seriesChart($("comm_cum"), [{ color: "--accent", pts: rs.map((r) => ({ x: r.round_id, y: r.total, tip: tip(r) })) }],
+    { xfmt: (v) => String(Math.round(v)), yfmt: fmtB, xlabel: "round: cumulative bytes", label: "Cumulative bytes", empty: "no traffic counted yet" });
+  const data = rs.reduce((a, r) => a + (r.bytes_up || 0) + (r.bytes_down || 0), 0), ctrl = rs.reduce((a, r) => a + (r.ctrl_bytes || 0), 0);
+  $("commnote").textContent = last ? `last round ${fmtB((last.bytes_up || 0) + (last.bytes_down || 0))} of tensors; control is ${data ? (100 * ctrl / data).toFixed(2) : "-"}% of data` : "";
+  $("commlegend").innerHTML = COMM.map(([, n, c]) => `<span><i style="background:var(${c})"></i>${n}</span>`).join("");
+}
+function renderLoss() {
+  const byRound = new Map();
+  for (const p of S.accuracy || []) if (p.test_loss != null) byRound.set(p.round_id, p);
+  const pts = [...byRound.values()].sort((a, b) => a.round_id - b.round_id);
+  seriesChart($("loss_round"), [{ color: "--accent", pts: pts.map((p) => ({ x: p.round_id, y: Number(p.test_loss), tip: `round ${p.round_id}\ntest loss ${Number(p.test_loss).toFixed(4)}\naccuracy ${pct(p.test_acc)}` })) }],
+    { tight: true, xfmt: (v) => String(Math.round(v)), yfmt: (v) => v.toFixed(v < 1 ? 3 : 2), xlabel: "round", label: "Test loss per round", empty: "no test loss yet" });
+  const last = pts[pts.length - 1];
+  $("lossnote").textContent = last ? `latest ${Number(last.test_loss).toFixed(4)} at round ${last.round_id}` : "";
+}
+
 /* ------------------------------------------------------------ submissions */
 const SUB_ROWS = [["accepted", /^ACCEPTED$/, "--ok"], ["late", /LATE/, "--warn"], ["stale term", /STALE/, "--bad"],
   ["duplicate", /DUPLICATE/, "--idle"], ["conflict", /CONFLICT/, "--bad"], ["other rejected", null, "--muted"]];
@@ -488,7 +561,7 @@ $("theme").addEventListener("click", () => {
 });
 
 function render() {
-  renderTiles(); renderCluster(); renderTimeline(); renderAccuracy(); renderSubs(); renderChecks(); renderLog();
+  renderTiles(); renderCluster(); renderTimeline(); renderAccuracy(); renderComm(); renderLoss(); renderSubs(); renderChecks(); renderLog();
 }
 function frame() {
   if (dirty) { dirty = false; try { render(); } catch (e) { console.error(e); } }

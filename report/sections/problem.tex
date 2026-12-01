@@ -1,8 +1,35 @@
-\section{Introduction}\label{sec:intro}
+\section{Problem definition}\label{sec:problem}
+
+\subsection{The federated learning setting}\label{sec:setting}
 
 Federated learning moves training to the data: clients train locally and send only model updates
-to a server that averages them~\cite{mcmahan2017}. That one sentence hides four distributed-systems
-problems, and this project is built around them.
+to a server that averages them~\cite{mcmahan2017}. In round $t$ the server selects a cohort
+$\Sel$ of clients and sends them the global model $w_t$; each client $k$ runs $E$ local epochs of
+SGD with batch size $B$ on its $n_k$ samples and returns its model $w^k_{t+1}$. In a system with
+deadlines and dropouts the average must be taken over the \emph{accepted} set $\Acc\subseteq\Sel$,
+the updates that actually arrived in time and were committed, not over the selected set. FedAvg
+weights each accepted model by its sample count:
+\begin{equation}\label{eq:fedavg}
+  w_{t+1}=\sum_{k\in\Acc}\frac{n_k}{N_t}\,w^k_{t+1},\qquad N_t=\sum_{k\in\Acc}n_k .
+\end{equation}
+Deciding $\Acc$ consistently, even when the coordinator fails mid-round, is exactly what the
+replicated log of Section~\ref{sec:design} is for. When client data is non-IID, local models drift
+towards their own optima (\emph{client drift}). Label skew is usually simulated by drawing each
+client's class proportions from a Dirichlet distribution with concentration
+$\alpha$~\cite{hsu2019}; smaller $\alpha$ means stronger skew.
+
+\subsection{The Topic 26 specification}\label{sec:spec}
+
+The course topic asks for a specification-complete federated averaging system: a coordinator and a
+small number of clients (we use five, on separate nodes, talking gRPC) that run numbered rounds
+with a deadline and a minimum participation $K$; IID, Dirichlet ($\alpha=0.1,0.5,1.0$) and
+two-class data splits; FedProx; a centralized baseline to compare against; and per-client byte
+accounting. This is goal G1 below, and it is the part of the project that Section~\ref{sec:eval-spec}
+evaluates on MNIST. Everything else in this report is what we built around it, because that
+one sentence of FedAvg hides four distributed-systems problems.
+
+\subsection{Four problems that federated learning hides}\label{sec:fourproblems}
+
 \begin{enumerate}
   \item \textbf{The server is a single point of failure.} If the coordinator dies mid-round, which
     updates counted, and can a successor finish the round without counting anything twice? This
@@ -76,12 +103,15 @@ threshold are out of scope, as are Raft snapshots, membership changes and pre-vo
 Section~\ref{sec:sysmodel} states the full system model.
 
 \subsection{Report structure}
-Section~\ref{sec:background} reviews the algorithms we build on. Section~\ref{sec:design} presents
-the system model and the design: the control/data-plane split, the round state machine, fencing,
-determinism, secure aggregation inside Raft, and the privacy/robustness interplay.
-Section~\ref{sec:implementation} describes the codebase, the SLURM and GPU deployment, the chaos
-engine and the checkers. Section~\ref{sec:evaluation} reports experiments E0--E14, with the
-fault-tolerance results (including a systems view of a 200-round integration run) in
-Section~\ref{sec:eval-ft}. Section~\ref{sec:discussion} discusses lessons, limitations and threats
-to validity, and Section~\ref{sec:conclusion} concludes. The appendices give the command behind
-every figure, the live demo, and the proposal against what was delivered.
+The report follows the order in which a reader would ask the questions. Section~\ref{sec:challenges}
+explains why the problem is hard, on the learning side and on the systems side;
+Section~\ref{sec:approaches} reviews the approaches that exist, and Section~\ref{sec:drawbacks} what
+each of them leaves open. Section~\ref{sec:solution} gives the intuition and the design decisions
+of our solution, and Section~\ref{sec:design} shows how it works: the architecture, the protocols,
+a complexity analysis, and the implementation (codebase, deployment, chaos engine, checkers).
+Section~\ref{sec:evaluation} compares the mechanisms with their baselines in experiments E0--E14,
+with the fault-tolerance results (including a systems view of a 200-round integration run) in
+Section~\ref{sec:eval-ft}. Section~\ref{sec:conclusion} concludes, and
+Section~\ref{sec:discussion} states what did not work, the limitations, the threats to validity and
+the future work. The appendices give the command behind every figure, the live demo, and the
+proposal against what was delivered.

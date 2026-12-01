@@ -120,3 +120,19 @@ def test_malicious_clients_and_asr_series():
     assert LiveState().snapshot()["cluster"]["attack"] is None
     page = (STATIC / "index.html").read_text(encoding="utf-8")
     assert "malicious" in page and "asr" in page
+
+
+def test_communication_and_loss_series():
+    """Per-round traffic counters from the metrics rows reach the round records (communication panel),
+    and test loss reaches the accuracy points (loss panel)."""
+    col, _ = make(events=round_events())
+    col.ingest(ev("metrics", 120, round_id=1, outcome="commit", test_acc=0.7, test_loss=0.9,
+                  bytes_up=4_000_000, bytes_down=4_100_000, ctrl_bytes=60_000, cum_bytes=8_100_000))
+    snap = col.state.snapshot()
+    r1 = snap["rounds"]["1"]
+    assert (r1["bytes_up"], r1["bytes_down"], r1["ctrl_bytes"], r1["cum_bytes"]) == (4_000_000, 4_100_000, 60_000,
+                                                                                       8_100_000)
+    assert snap["rounds"]["0"]["bytes_up"] is None  # round 0 logged no traffic
+    assert [p["test_loss"] for p in snap["accuracy"]] == [1.2, 0.9]
+    page = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert all(k in page for k in ("comm_round", "comm_cum", "loss_round", "cum_bytes", "ctrl_bytes"))

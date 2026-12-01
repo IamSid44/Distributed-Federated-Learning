@@ -60,11 +60,18 @@ def portable(plan: dict) -> dict:
 
 def make_plan(config: str, hosts: list[str], overrides: list[str], *, replicas: int = 3,
               scenario: str | None = None, port_base: int = 21000, python: str = "python",
-              restart_after: float = 3.0, stamp: str | None = None) -> dict:
+              restart_after: float = 3.0, stamp: str | None = None, live_dashboard: bool = True) -> dict:
+    """With `live_dashboard`, machine A's agent also runs the dashboard: it ingests every process's events on
+    port base+8 (the plan's obs_addr, so the agents set DFL_OBS_ADDR) and serves the page on base+9, both
+    inside the port range the machines already open."""
     stamp = stamp or time.strftime("%Y%m%d-%H%M%S")
+    collector = None
+    if live_dashboard:
+        collector = (f"{{python}} -u -m dfl.obs.dashboard --listen 0.0.0.0:{port_base + 9} --ingest 0.0.0.0:{{port}} "
+                     f"--config {_rel(str(Path(config).resolve()))} --replicas {replicas}")
     plan = build(config, hosts, overrides, replicas=replicas, base=port_base,
                  local_root=f"runs/_procs/lan_{stamp}", runs_root=Path("runs"), scenario=scenario, python=python,
-                 restart_after=restart_after, stamp=stamp)
+                 restart_after=restart_after, stamp=stamp, collector=collector)
     return portable(plan)
 
 
@@ -83,8 +90,11 @@ def commands(plan: dict, plan_path: str, scenario: str | None, dash_port: int = 
                 f"python -m dfl.deploy.agent --plan {plan_path} --host {h}", ""]
     out += [f"# machine A ({a}), in another terminal, once every agent is up:",
             f"python -m dfl.deploy.slurm drive --plan {plan_path}{scen} --timeout 7200",
-            f"# optional, dashboard on http://{a}:{dash_port}/ (polls the coordinators; no event push):",
-            f"python -m dfl.obs.dashboard --plan {plan_path} --listen 0.0.0.0:{dash_port}",
+            *(["# live dashboard (started by machine A's agent, every process pushes its events to it):",
+               f"#   http://{a}:{int(plan['obs_addr'].rsplit(':', 1)[1]) + 1}/"]
+              if plan.get("obs_addr") else
+              [f"# optional, dashboard on http://{a}:{dash_port}/ (polls the coordinators; no event push):",
+               f"python -m dfl.obs.dashboard --plan {plan_path} --listen 0.0.0.0:{dash_port}"]),
             "# status at any time:",
             f"python -m dfl.chaos.control --plan {plan_path} status", "",
             "# afterwards: every machine",
@@ -115,7 +125,9 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--port-base", type=int, default=21000, help="first of 100 TCP ports used on every machine")
     p.add_argument("--python", default="python", help="interpreter name on the machines (venv active)")
     p.add_argument("--restart-after", type=float, default=3.0)
-    p.add_argument("--dash-port", type=int, default=8080)
+    p.add_argument("--dash-port", type=int, default=8080, help="only with --no-live-dashboard (polling dashboard)")
+    p.add_argument("--no-live-dashboard", action="store_true",
+                   help="do not run the event-push dashboard on machine A (port base+9)")
     p.add_argument("--out", default=None, help="default: runs/_plans/lan_<stamp>.json")
     p.add_argument("overrides", nargs="*")
     q = sub.add_parser("prepare", help="write this machine's client data for the plan")
@@ -127,7 +139,8 @@ def main(argv: list[str] | None = None) -> int:
     stamp = time.strftime("%Y%m%d-%H%M%S")
     scenario = _rel(str(Path(a.scenario).resolve())) if a.scenario else None
     plan = make_plan(a.config, a.hosts, a.overrides, replicas=a.replicas, scenario=a.scenario,
-                     port_base=a.port_base, python=a.python, restart_after=a.restart_after, stamp=stamp)
+                     port_base=a.port_base, python=a.python, restart_after=a.restart_after, stamp=stamp,
+                     live_dashboard=not a.no_live_dashboard)
     out = Path(a.out or ROOT / "runs" / "_plans" / f"lan_{stamp}.json")
     out.parent.mkdir(parents=True, exist_ok=True)
     plan_schema.dump(plan, out)

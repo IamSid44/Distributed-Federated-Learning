@@ -349,6 +349,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--duration-ms", type=int, default=20_000)
     ap.add_argument("--workers", type=int, default=1)
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--out", help="also write a JSON summary (seeds, passed, failed, totals, git SHA) to this file")
     a = ap.parse_args(argv)
     if a.verbose:
         for s in range(a.first, a.first + a.seeds):
@@ -371,6 +372,21 @@ def main(argv: list[str] | None = None) -> int:
     print("totals:", totals)
     for s, err in failures[:20]:
         print(f"  seed {s}: {err}")
+    if a.out:
+        import json
+        import platform
+        import time
+        from pathlib import Path
+
+        from dfl.runs import git_sha
+
+        out = Path(a.out)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps({
+            "nodes": a.nodes, "first": a.first, "seeds": a.seeds, "duration_ms": a.duration_ms,
+            "passed": len(ok), "failed": len(failures), "failures": failures[:100], "totals": totals,
+            "git": git_sha(), "host": platform.node(), "finished": time.strftime("%Y-%m-%d %H:%M:%S"),
+        }, indent=1))
     return 1 if failures else 0
 
 

@@ -26,3 +26,10 @@ report/*.toc
 report/*.fls
 report/*.fdb_latexmk
 report/*.synctex.gz
+
+# secrets (API keys) never go in the repo
+.env
+*.env
+.env.*
+# local W&B run cache (results are synced to the W&B project)
+wandb/

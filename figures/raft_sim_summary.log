@@ -1,0 +1,6 @@
+# Raft randomized simulator (python -m dfl.exp RAFT), GPU server, 24 workers, finished 2026-11-18 14:16 IST.
+# Source: runs/_logs/raft.log inside runs/_archive/gpu_runs_results.tar.gz. First block: 3 replicas; second: 5 replicas.
+seeds 0..9999: 10000 passed, 0 failed
+totals: {'msgs': 151692138, 'dropped': 8579782, 'crashes': 443364, 'partitions': 152939, 'elections': 140508, 'committed': 4648242}
+seeds 0..1999: 2000 passed, 0 failed
+totals: {'msgs': 61117790, 'dropped': 3491256, 'crashes': 96564, 'partitions': 30776, 'elections': 31553, 'committed': 964851}

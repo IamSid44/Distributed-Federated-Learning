@@ -1,6 +1,10 @@
-\section{Implementation}\label{sec:implementation}
+\subsection{Implementation}\label{sec:implementation}
 
-\subsection{Code organization}\label{sec:impl-code}
+The previous subsections described the protocols; this one describes the code that implements them, how
+it is deployed and tested, and what the audit of it found.
+
+
+\subsubsection{Code organization}\label{sec:impl-code}
 
 The system is a single Python package, \code{dfl}, organized around six plugin interfaces
 (\code{dfl/\allowbreak interfaces/\allowbreak plugins.py}): \code{Trainer} (initialize, train on a shard, evaluate),
@@ -39,7 +43,7 @@ Package & Role \\
 \end{tabularx}
 \end{table}
 
-\subsection{Technology}
+\subsubsection{Technology}
 Python 3.11, PyTorch for training, gRPC and Protocol Buffers for every RPC, and our own Raft and
 blob store. The \code{cryptography} package supplies X25519, HKDF, ChaCha20 and AES-GCM; Shamir
 sharing over $\mathrm{GF}(2^{521}-1)$ is our own. Opacus provides only the RDP accountant; Hugging
@@ -48,7 +52,7 @@ Unlike the proposal, there is no Docker, \code{tc netem} or Toxiproxy in the mai
 grants no root, so fault injection is a userspace proxy (Section~\ref{sec:impl-chaos}), and Raft
 has no snapshots.
 
-\subsection{Reproducibility}\label{sec:impl-repro}
+\subsubsection{Reproducibility}\label{sec:impl-repro}
 All randomness is derived from (root seed, name, client, round), and deterministic algorithms are
 enabled. Every run writes \code{runs/<id>/} with the fully resolved config and its hash, the git
 SHA, the seed, the split manifest and its hash, per-round metrics and the final model hash. Every
@@ -58,7 +62,7 @@ script; \code{--dry-run} lists the runs and \code{--backend slurm} prints the \c
 commands. Each summary CSV next to a figure lists the run id of every run behind it.
 Appendix~\ref{app:reproduce} gives the command for every figure.
 
-\subsection{Deployment}\label{sec:impl-deploy}
+\subsubsection{Deployment}\label{sec:impl-deploy}
 
 The same plan / agent / proxy path runs on one machine and across machines. A \emph{plan} assigns
 roles (blob nodes, replicas, clients) and ports to nodes; one \emph{agent} per node starts, kills,
@@ -81,9 +85,19 @@ deployed FedLoRA gate (E10) ran on a GPU server: client processes share one GPU,
 trains in a short-lived process under a GPU lock so that an idle client holds no GPU memory. Two
 details matter for bit-identical results: deployed clients train on the CPU by default, and each
 deployed client process limits itself to $\mathit{cpu\_count}/(N+1)$ intra-op threads
-(Section~\ref{sec:eval-e0}).
+(Section~\ref{sec:eval-e0}). Figure~\ref{fig:deploymap} maps the deployment tiers: the SLURM CPU
+cluster with a per-node agent and chaos proxy, the GPU server for emulation sweeps and FedLoRA, two
+GPU laptops on a LAN, and the single-laptop loopback fallback used for the demo
+(Appendix~\ref{app:demo}).
 
-\subsection{Chaos engine}\label{sec:impl-chaos}
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\linewidth]{diagrams/deployment_map.pdf}
+\caption{Deployment tiers: the SLURM CPU cluster, the GPU server, two GPU laptops on a LAN, and the
+single-laptop loopback fallback, with the per-node agents and chaos proxies.}\label{fig:deploymap}
+\end{figure}
+
+\subsubsection{Chaos engine}\label{sec:impl-chaos}
 
 The chaos engine is our own userspace implementation (no root, no \code{tc netem}), so it runs on
 the SLURM cluster. Scenarios are seeded YAML timelines keyed on wall time, rounds or round phases;
@@ -125,7 +139,7 @@ backdoor attack success, checker board) follow a run as it happens or replay a f
 chaos engine and dashboard replaced an earlier fault proxy and dashboard when the two development
 branches were merged.
 
-\subsection{Raft torture simulator}\label{sec:impl-sim}
+\subsubsection{Raft torture simulator}\label{sec:impl-sim}
 Because the Raft core is a pure state machine, it can also be driven by an in-process simulator with
 deterministic seeds. The simulator drops, duplicates, delays and reorders messages, partitions the
 cluster, and crashes and restarts nodes, with a fault profile drawn per seed (including a
@@ -136,7 +150,7 @@ CheckQuorum off, because the leader churn it damps is what exposes some bugs. It
 (150--300\,ms) are shorter than the deployment's (1--2\,s). As a mutation test, five planted bugs
 must each be caught (Section~\ref{sec:eval-raft}).
 
-\subsection{Correctness audit}\label{sec:impl-audit}
+\subsubsection{Correctness audit}\label{sec:impl-audit}
 
 An audit of the first E5 and Raft runs found bugs that none of those runs had triggered
 (Table~\ref{tab:audit}). All are fixed, have unit tests, and are exercised by the E5, Raft and chaos
