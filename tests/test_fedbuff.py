@@ -39,7 +39,7 @@ def test_staleness_discount():
 
 
 def test_async_supports_central_dp_only():
-    # from the deploy-mode branch's mode-matrix test: distributed noise has no fixed cohort to size it for
+    # distributed noise has no fixed cohort to size it for
     with pytest.raises(ValueError, match="async"):
         load_config(None, ["async.enabled=true", "dp.mode=distributed"])
     load_config(None, ["async.enabled=true", "dp.mode=central", "dp.sigma=1.0"])

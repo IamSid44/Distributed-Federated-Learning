@@ -25,7 +25,7 @@ tags: [federated-learning, distributed-systems, raft, secure-aggregation]
 ---
 # Distributed Federated Learning: results
 
-Result figures, summary tables and raw run archives of the Distributed Systems course project
+Result figures, summary tables and raw run archives of
 "Distributed Federated Learning with a Replicated Coordinator, Secure Aggregation and Byzantine
 Robustness". Each run directory in `archives/*.tar.gz` holds `config.yaml`, `meta.json` (git SHA,
 config hash), `metrics.jsonl` and the final model hash; `figures/` were made only by `analysis/*.py`
@@ -42,8 +42,7 @@ def publish_hf(repo: str, include_archives: bool) -> None:
                     repo_type="dataset", commit_message="dataset card")
     api.upload_folder(folder_path=ROOT / "figures", path_in_repo="figures", repo_id=repo,
                       repo_type="dataset", commit_message="figures and summary tables")
-    extra = [ROOT / "report" / "main.pdf", ROOT / "report" / "REPORT.md"]
-    extra += [Path(p) for p in glob.glob(str(ROOT / "presentation" / "*.pptx"))]
+    extra = [ROOT / "docs" / "slides.pdf"]
     if include_archives:
         extra += [Path(p) for p in glob.glob(str(ROOT / "runs" / "_archive" / "*.tar.gz"))]
     for f in extra:

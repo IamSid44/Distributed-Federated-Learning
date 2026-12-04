@@ -88,7 +88,7 @@ def test_qsgd_more_bits_is_more_accurate():
 
 
 def test_q8_is_unbiased_bytes_and_levels():
-    # ported from the deploy-mode branch's Compressor(kind=q8): max-abs scale, stochastic rounding, d + 4 bytes
+    # q8: max-abs scale, stochastic rounding, d + 4 bytes
     x = torch.linspace(-1, 1, 50)
     c = _mk("q8")
     state = {"seed": 0}

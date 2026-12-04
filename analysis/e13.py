@@ -3,7 +3,7 @@
 Reads finished runs e13_compress_* (FL, python -m dfl.grid experiments/e13/compress.yaml) and
 e13_cgossip_* (CHOCO-gossip, python -m dfl.gossip.run --config experiments/e13/compress_gossip.yaml).
 `--tag mnist` reads the MNIST variant instead (mnist_e13_*, experiments/e13/mnist_grid.yaml: the McMahan CNN,
-N = 10, K = 5, 30 rounds; the deploy-mode branch's 8-method table) and prefixes the outputs with mnist_.
+N = 10, K = 5, 30 rounds, 8 methods) and prefixes the outputs with mnist_.
 
   e13_compression.png             FL test accuracy vs cumulative uplink MB (log x); left with error feedback,
                                   right without; the uncompressed run is in both

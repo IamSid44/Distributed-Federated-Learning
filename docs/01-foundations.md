@@ -16,7 +16,7 @@ The main models here ([models.py](../dfl/plugins/trainers/models.py)):
 
 | Model | Used for | P |
 |---|---|---|
-| `mnist_cnn` (the McMahan et al. CNN) | MNIST specification runs (E0 to E4) | 1,663,370 |
+| `mnist_cnn` (the McMahan et al. CNN) | MNIST runs (E0 to E4) | 1,663,370 |
 | `small_cnn` | E5, E6, E8, E9 (MNIST), E11, E12 | 114,314 |
 | `cifar_gn_cnn` (GroupNorm, no BatchNorm) | every CIFAR-10 grid | about 190,000 |
 | `femnist_cnn` | FEMNIST (62 classes) | |
@@ -49,7 +49,7 @@ A **CNN** (convolutional neural network) slides small learned filters over the i
 
 | Data set | Content | Classes | Role |
 |---|---|---|---|
-| MNIST | 28×28 handwritten digits, 60k train / 10k test | 10 | Specification baseline. Too easy: almost everything reaches 98 to 99% |
+| MNIST | 28×28 handwritten digits, 60k train / 10k test | 10 | Baseline. Too easy: almost everything reaches 98 to 99% |
 | CIFAR-10 | 32×32 colour photos, 50k / 10k | 10 | The real benchmark: the GroupNorm CNN plateaus near 70%, leaving room to separate methods |
 | FEMNIST | handwritten characters, naturally split by writer (LEAF) | 62 | Natural non-IID data: one writer is one client. The grid uses the first 400 writers (`femnist400`) |
 

@@ -26,8 +26,8 @@ and the emulator's sim.crash / sim.join also apply. Membership notices a departu
 `detect_steps` steps (0: at once, the ideal SWIM); until then exchanges with the departed node time
 out and the weight stays on the sender; with `gossip.stale_mix: true` (sync only) the departed node
 instead keeps its last model in its neighbours' averages, frozen, as if they reused the last message
-they got from it (the deploy-mode branch's crash study; detect_steps 0 / ~3 / huge reproduces its
-oracle / swim / none detectors). W is then rebuilt over the alive nodes (gossip.rewire:
+they got from it (the E14 crash study; detect_steps 0 / ~3 / huge model
+oracle / swim / no failure detection). W is then rebuilt over the alive nodes (gossip.rewire:
 the same topology kind over the survivors; false: the induced subgraph, which can disconnect).
 A rejoining node pulls the model of a random neighbour in the new graph before training again.
 

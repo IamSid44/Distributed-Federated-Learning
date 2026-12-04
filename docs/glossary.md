@@ -86,7 +86,7 @@ Alphabetical. The number in brackets is the chapter that explains the term: [01]
 
 **E (local epochs)**: passes over the local data per round. [01]
 
-**E0 to E14, WS0, RAFT**: the experiments. E13 is update compression, E14 is gossip learning and SWIM. [06]
+**E0 to E14, RAFT**: the experiments. E13 is update compression, E14 is gossip learning and SWIM. [06]
 
 **Election timeout**: how long a follower waits without a leader before starting an election (1 to 2 s deployed, 150 to 300 ms in the simulator). [02]
 
@@ -214,4 +214,3 @@ Alphabetical. The number in brackets is the chapter that explains the term: [01]
 
 **Vote-disruption guard**: ignore RequestVote while a live leader is known (Raft paper section 6). [02]
 
-**Workqueue**: `scripts/server/workqueue.py`: turns registry variants into commands that several grid workers share through claims. [05]

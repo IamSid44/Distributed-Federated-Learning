@@ -57,7 +57,7 @@ def test_spectral_gap_ordering(n):
 
 
 def test_metropolis_weights_and_known_gaps():
-    # ported from the deploy-mode branch's dfl.gossip.graphs tests: exact weights, ring < torus < complete
+    # exact weights, ring < torus < complete
     w = T.mixing(T.build("ring", 16))
     assert w[0, 1] == pytest.approx(1 / 3) and w[0, 0] == pytest.approx(1 / 3) and w[0, 2] == 0.0
     w = T.mixing(T.build("torus", 16))

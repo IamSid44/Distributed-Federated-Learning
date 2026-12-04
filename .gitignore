@@ -16,17 +16,6 @@ dfl/proto/*_pb2.py
 dfl/proto/*_pb2.pyi
 dfl/proto/*_pb2_grpc.py
 
-# LaTeX build byproducts (report/main.pdf is committed)
-report/*.aux
-report/*.log
-report/*.bbl
-report/*.blg
-report/*.out
-report/*.toc
-report/*.fls
-report/*.fdb_latexmk
-report/*.synctex.gz
-
 # secrets (API keys) never go in the repo
 .env
 *.env

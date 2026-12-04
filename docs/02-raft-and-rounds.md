@@ -58,14 +58,14 @@ State Machine Safety is what the application relies on: every replica runs the s
 
 ## 2.5 Two liveness guards: CheckQuorum and the vote-disruption rule
 
-Plain Raft is safe but has two liveness problems that the chaos runs hit (both ported from the `deploy-mode` branch into [core.py](../dfl/raft/core.py)):
+Plain Raft is safe but has two liveness problems that the chaos runs hit (both handled in [core.py](../dfl/raft/core.py)):
 
 - **CheckQuorum.** A leader cut off from the majority keeps believing it leads and keeps answering clients it can no longer commit for. Now a leader that has not heard from a majority within one election timeout steps down (same term).
 - **Vote-disruption guard (Raft paper section 6).** A node isolated by a partition keeps timing out and raising its term. When it reconnects, its high-term `RequestVote` would depose a perfectly healthy leader. Now a node ignores a `RequestVote` while it is the leader or has heard from a live leader within the minimum election timeout.
 
 Worked example. Replicas r0 (leader, term 5), r1, r2. A partition isolates r2 for 10 s; r2 keeps timing out and reaches term 9. When the partition heals, r2 asks r0 and r1 for votes at term 9. Without the guard, r1 would adopt term 9, forget r0 as its leader, and the round in progress would stall for an election that r2 (with a stale log) cannot even win. With the guard, r1 (heard from r0 milliseconds ago) and r0 (the leader) simply ignore the request. The guard narrows the disruption rather than removing it: r0 can still learn term 9 from r2's reply to a heartbeat and step down; pre-vote would close that gap and is out of scope. Both guards are on by default (`check_quorum: true`); the simulator runs half of its seeds with them off (section 2.11).
 
-**Scope.** Fixed membership, no pre-vote (the two guards cover the disruption pre-vote would prevent), and **no snapshots or log compaction** (a run's log holds a handful of entries per round, so even 200 rounds stay small). The writeup's "snapshots" claim was cut.
+**Scope.** Fixed membership, no pre-vote (the two guards cover the disruption pre-vote would prevent), and **no snapshots or log compaction** (a run's log holds a handful of entries per round, so even 200 rounds stay small).
 
 ## 2.6 How the repo layers Raft
 
@@ -130,7 +130,7 @@ The log entries ([fl.proto](../dfl/proto/fl.proto) `RoundCommand`) and the check
 
 A refused command stays in the log as a no-op that every replica refuses identically, so a bad proposal never jams the log.
 
-**Phase names do not match one to one.** The writeup's figure draws seven states (Open, Keys, Collecting, Survivors, Unmasking, Aggregated, Committed); the code has six `Phase` values (`keys`, `collecting`, `survivors_committed`, `aggregated`, `committed`, `aborted`); there are eight failpoints (section 2.9). "Unmasking" is an activity between two logged states, not a state.
+**Phase names do not match one to one.** A round has seven conceptual steps (Open, Keys, Collecting, Survivors, Unmasking, Aggregated, Committed); the code has six `Phase` values (`keys`, `collecting`, `survivors_committed`, `aggregated`, `committed`, `aborted`); there are eight failpoints (section 2.9). "Unmasking" is an activity between two logged states, not a state.
 
 ## 2.8 The leader's loop and fencing in practice
 
@@ -197,7 +197,7 @@ Every point, armed or not, also emits a **`phase` event**; chaos scenarios can t
 [raft/sim.py](../dfl/raft/sim.py) runs the pure `RaftCore` on a simulated clock and a hostile network. A seed fully determines a run, so any failure replays exactly:
 
 ```
-python -m dfl.raft.sim --seeds 10000 --nodes 3 --workers 8     # the gate: zero violations
+python -m dfl.raft.sim --seeds 10000 --nodes 3 --workers 8     # expect zero violations
 python -m dfl.raft.sim --seeds 2000 --nodes 5 --workers 8
 python -m dfl.raft.sim --seeds 1 --first 4711 -v               # replay one seed
 ```

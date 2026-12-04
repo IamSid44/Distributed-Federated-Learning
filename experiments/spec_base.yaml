@@ -1,4 +1,4 @@
-# Shared settings for the Topic 26 spec experiments (E1 to E4).
+# Shared settings for the MNIST baseline experiments (E1 to E4).
 # Dataset and model are our choice: MNIST with the CNN of McMahan et al. (2017).
 dataset: {name: mnist}
 clients: {n: 5}

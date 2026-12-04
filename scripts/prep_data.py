@@ -1,6 +1,6 @@
 """Download and cache datasets once, before any grid starts (so runs never race on a download).
 
-    python scripts/server/prep_data.py [name ...]     # default: cifar10 femnist
+    python scripts/prep_data.py [name ...]     # default: cifar10 femnist (MNIST downloads on first use)
 """
 
 import sys

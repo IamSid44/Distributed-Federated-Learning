@@ -1,4 +1,4 @@
-# E14 crash study (from the deploy-mode branch's swim / oracle / none comparison): what failure detection
+# E14 crash study (swim / oracle / no detection): what failure detection
 # buys when 3 of 16 gossip nodes crash at once. D-PSGD (sync) on a 4x4 torus, MNIST, small CNN,
 # Dirichlet(0.5), 40 steps of 100 local SGD steps, nodes 2, 7 and 12 crash at step 15 and never return.
 # The topology is not rewired (neighbours just drop a node once it is declared dead).

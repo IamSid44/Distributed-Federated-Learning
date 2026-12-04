@@ -1,4 +1,4 @@
-# E13, MNIST variant (from the deploy-mode branch's 8-method table): bytes vs accuracy on the uplink with
+# E13, MNIST variant (8 methods): bytes vs accuracy on the uplink with
 # the McMahan CNN (1.66M parameters), N = 10, K = 5 per round, Dirichlet(0.5) label skew, 30 rounds,
 # plain mode (compression does not compose with SecAgg; validate() forbids it). Same compressors as the
 # CIFAR grid (dfl/plugins/compress.py); their wire formats differ slightly from that branch's

@@ -1,6 +1,6 @@
 # 05. Codebase and operations
 
-How the repository is organized, how one round flows through the code, how a deployed run is launched, faulted and checked, and how the experiment runs are actually operated on the GPU server and the CPU cluster right now. Read chapters 01 to 03 first.
+How the repository is organized, how one round flows through the code, how a deployed run is launched, faulted and checked, and how to run grids and deployments at scale. Read chapters 01 to 03 first.
 
 ## 5.1 Package map
 
@@ -27,7 +27,7 @@ How the repository is organized, how one round flows through the code, how a dep
 | [dfl/deploy/](../dfl/deploy/) | plan builder, per-node agent, local launcher, SLURM prepare/drive, LAN helper, collect/merge, E0/E5/E11 drivers |
 | [dfl/exp.py](../dfl/exp.py), [dfl/grid.py](../dfl/grid.py) | run any experiment by ID through [experiments/registry.yaml](../experiments/registry.yaml); resumable, shardable, claimable grids |
 | [experiments/](../experiments/), [analysis/](../analysis/) | YAML configs and chaos scenarios; one plot script per experiment (reads `runs/`, writes `figures/`) |
-| [scripts/server/](../scripts/server/), [scripts/slurm/](../scripts/slurm/), [scripts/demo/](../scripts/demo/) | how runs are launched on the GPU server and the cluster (section 5.9); sbatch scripts; the live demo |
+| [scripts/slurm/](../scripts/slurm/), [scripts/demo/](../scripts/demo/) | sbatch scripts for grids and deployments (section 5.9); the live demo |
 
 ## 5.2 Plugins, modes, emulation and deployment
 
@@ -39,7 +39,7 @@ The six plugin interfaces ([plugins.py](../dfl/interfaces/plugins.py)) are `Trai
 | Transport, clock | none; **simulated** clock (`sim_clock_s`) | gRPC; real wall clock |
 | Faults | `sim.*` config: slowdown, crash, dropout | failpoints, process kills and pauses, and network faults through the chaos proxy |
 | Speed-up | `emulation.batched=true`: one `torch.func.vmap` step for a whole cohort (allclose, not bit-identical, to the sequential trainer) | clients on CPU by default, each sized to its share of the CPUs |
-| Used for | the big sweeps (E1 to E4, E6, E8, E9, E11, E12, E13, E14) | systems claims (E0, E5, the 200-round run, WS0 gate, deployed E10 and E11, the demo) |
+| Used for | the big sweeps (E1 to E4, E6, E8, E9, E11, E12, E13, E14) | systems claims (E0, E5, the 200-round run, the determinism check, deployed E10 and E11, the demo) |
 | Entry | `python -m dfl.emulation.run --config ...` | `python -m dfl.deploy.local --config ...` |
 
 ## 5.3 Configs, grids and the registry
@@ -138,7 +138,7 @@ timeline:
 - **Triggers**: exactly one of `at` (seconds after the first leader), `at_round`, `at_phase` (once the leader logs that phase event; lands about 0.5 s later), `every`, `every_rounds`; `for:` heals after that many seconds.
 - `failpoints` and the `byzantine` event are **compiled into the run config** before start, so they fire at exactly the same point every run; everything random draws from `(seed, purpose, event, firing)`.
 
-The [engine](../dfl/chaos/engine.py) polls every coordinator directly (never through a proxy) to resolve "leader" at the moment a fault fires, then tells the agents what to do. A partition isolates the target's node (all links in and out). Every fault is logged to `chaos.jsonl`. Shipped scenarios: `leader_kill`, `partition_leader`, `slow_links`, `client_churn`, `mixed` (the 50-round WS0 gate), `mixed_200` (the 200-round integration run) and the `demo_*` set.
+The [engine](../dfl/chaos/engine.py) polls every coordinator directly (never through a proxy) to resolve "leader" at the moment a fault fires, then tells the agents what to do. A partition isolates the target's node (all links in and out). Every fault is logged to `chaos.jsonl`. Shipped scenarios: `leader_kill`, `partition_leader`, `slow_links`, `client_churn`, `mixed` (the 50-round determinism check), `mixed_200` (the 200-round integration run) and the `demo_*` set.
 
 ## 5.7 Watching a run: events, live checkers, dashboard
 
@@ -153,50 +153,24 @@ Every process calls [`emit.emit(stream, **fields)`](../dfl/obs/emit.py): one JSO
 .\.venv\Scripts\python -m dfl.deploy.local --config experiments/e1/iid.yaml --replicas 3 --scenario experiments/chaos/leader_kill.yaml rounds=4 clients.n=4
 ```
 
-Laptops are for tests, tiny smoke runs, the dashboard and demo rehearsal; real runs go to the servers below.
+Laptops are for tests, tiny smoke runs, the dashboard and demo rehearsal; real sweeps want a GPU machine or a cluster (section 5.9).
 
-## 5.9 How the runs were operated
+## 5.9 Running at scale
 
-Two machines did all the heavy work (18 to 19 November 2026). Neither was a laptop, neither gave root, and both were shared with other users.
+Nothing needs root: the chaos proxy is a userspace TCP proxy and all state lives on local disk.
 
-| | GPU server | CPU cluster |
-|---|---|---|
-| Hardware | 2× RTX PRO 6000 Blackwell; GPU 0 shared (another user's vLLM held about 60 GB), GPU 1 MIG-split (we had one 48 GB slice) | SLURM, 7 usable nodes of 48 to 96 cores, shared and busy; 10 GB home quota |
-| Repo, Python | a checkout on the server's scratch disk, a shared venv, models in a shared Hugging Face cache (`HF_HOME`) | a checkout in the home directory, venv on the system Python 3.11 (the cluster's 3.12 module lacks `_ctypes`); an `env.sh` sourced by every job |
-| Scheduler | none (SLURM is not configured there): **tmux** | **sbatch** only; never run work on the login node |
-| Jobs | every emulation grid, E9 shadow MIA, E10 FedLoRA, pilots, the Raft simulator | every deployed experiment: E0, E5 (failpoints, chaos, 200-round integration), WS0 gate, E11 deployed, E7 benchmark, demo dry run |
-| Logs | `runs/_logs/<window>.log` and `<window>.done` (holds the exit code) | job ids in `runs/_slurm/jobs.tsv`, job output in `runs/_slurm/` |
-| Watch | `tmux attach -r -t dfl` on the server (read-only) | `squeue -u $USER`; `column -t runs/_slurm/jobs.tsv` |
+**Emulation grids.** Start `python -m dfl.grid <grid.yaml> --claim` in as many terminals or machines as you like (pin one GPU each with `CUDA_VISIBLE_DEVICES`). Each worker claims a run by creating `runs/_claims/<name>_s<seed>.json` exclusively, runs it and moves on; finished runs are skipped, so a crashed worker is simply restarted. Run `python scripts/prep_data.py` once first so workers never race on a dataset download. On SLURM, `python -m dfl.exp <ID> --backend slurm` prints the array-job commands ([array_grid.sbatch](../scripts/slurm/array_grid.sbatch)).
 
-Both machines have since been cleaned up. The run directories (metrics, configs, checker reports; no model weights) are archived outside the repo, and every figure and summary table in `figures/` was produced from them by `analysis/*.py`.
+**Deployed runs on SLURM.** [deploy.sbatch](../scripts/slurm/deploy.sbatch) runs `prepare` → one agent per node with `srun --overlap` → `drive` on the first node → `collect push` on every node → `merge` → the post-run checkers, and exits non-zero if the drive or any checker failed. Use 3 nodes (one coordinator replica each) when failover matters. It asks for 8 CPUs and 16 GB per node with `OMP_NUM_THREADS=2` and no `--exclusive`, so it fits on shared nodes. Raft fsyncs every entry, so deployed state lives on node-local disk (`/tmp/$USER/dfl/<jobid>`) and only `collect` copies it to the shared file system. Chain dependent jobs with `--dependency=afterok:<ids>`.
 
-### GPU server: tmux windows, claim files and lanes
+**Thread sizing.** `os.cpu_count()` reports every core of a node even inside a small allocation, which oversubscribes the clients and makes every round miss its deadline. [cpus.py](../dfl/common/cpus.py) uses the process's CPU affinity and gives each client `usable_cpus // (n_clients + 1)` threads; an explicit `OMP_NUM_THREADS` always wins. E0 pins the same thread count on its emulated and deployed sides, because bit-identity needs the same floating-point reduction order.
 
-Everything runs in the tmux session `dfl`, **one window per job**. A helper `job <window> <gpu> <command>` opens the window, activates the venv, pins `CUDA_VISIBLE_DEVICES` and `OMP_NUM_THREADS=4`, tees output to `runs/_logs/<window>.log` and writes the exit code to `<window>.done`. A window that must wait for another polls for its `.done` file every 20 s (`wait_for`): a home-made dependency, since there is no scheduler. `ONLY="a b" bash <script>` (re)starts just those windows.
-
-- [gpu_batch1.sh](../scripts/server/gpu_batch1.sh): `data` (download CIFAR-10 and FEMNIST once, [prep_data.py](../scripts/server/prep_data.py), so runs never race on a download), `hf` (prefetch Qwen models, Dolly and the six text domains into the HF cache), three `pilot` workers sharing the two CIFAR pilot grids through `--claim`, `raft` (the 10,000- and 2,000-seed simulations on 24 CPU workers), `e10smoke` (Dolly smoke, then the deployed FedLoRA smoke, its emulated twin and the bit-identity check).
-- [gpu_batch2.sh](../scripts/server/gpu_batch2.sh): seven **grid workers** (`q0a..q0d` on GPU 0, `q1a..q1c` on GPU 1, later `q1d` for E9 MNIST) that each run [workqueue.py](../scripts/server/workqueue.py) `grids` over the same priority list (E1 cifar/femnist, E2, E3, E4, E9, E13, E6, E14, E8, E11, MNIST reruns). `workqueue.py` expands each registry variant into its commands and adds `--claim` to every grid, so all workers walk the same list and never run the same entry twice; one `singles` window runs the non-grid steps (centralized baselines, SWIM simulations) once. A `shadow` window waits until both E9 grids have no `todo` left, then runs the shadow-model MIA.
-- [gpu_e10.sh](../scripts/server/gpu_e10.sh) + [e10_lane.sh](../scripts/server/e10_lane.sh): FedLoRA **lanes**, one per GPU. `e10h` (GPU 0) does the 1.5B headline, then helps with the sweep and the flat grid; `e10s` (GPU 1) does the 0.5B sweep, the flat grid, the headline, then the deployed FedLoRA pair. A lane claims a grid entry with `mkdir runs/_claims/e10/<grid>_<i>` (mkdir is atomic: exactly one lane succeeds), runs it, and on failure (typically CUDA out of memory on the shared GPU) **removes the claim** so a later pass or another lane retries it after a 10-minute pause, up to 4 passes. A claim left by a killed lane must be deleted by hand.
-- [eta.py](../scripts/server/eta.py) estimates the remaining time: it counts local SGD steps of the finished runs of the last hour to get a rate, then divides the remaining grids' steps by it.
-
-Why these patterns: claims let any number of workers share a list without a coordinator and survive a crash (finished runs are skipped, stale claims expire); lanes are the same idea for LLM entries that may fail transiently; `.done` files give dependencies without SLURM.
-
-### CPU cluster: sbatch, dependencies, node-local state
-
-Both scripts run on the login node and only submit; each submission is appended to `runs/_slurm/jobs.tsv` (id, time, what).
-
-- [cluster_batch1.sh](../scripts/server/cluster_batch1.sh): E5 failpoint sweep (80 runs, one node, 16 CPUs, sequential); the four E5 chaos scenarios on **3 nodes** each (one coordinator replica per machine is what makes failover meaningful); E0 and E11 deployed on one node each; E7 as two array jobs (one group size `n` per task); a CIFAR-10 cache job; and the **200-round integration run** (5 nodes, 16 CPUs and 48 GB each) submitted with `--dependency=afterok:<cifar prep>:<4 chaos jobs>`, so it starts only if all of those succeeded.
-- [cluster_batch2.sh](../scripts/server/cluster_batch2.sh): the **WS0 gate** (the `mixed` scenario, 50 rounds, twice, 3 nodes), a cross-run checker job `afterok` both (C10: the two runs must agree round by round and on the final hash), and a non-interactive dry run of the demo (prepare, acts 1 to 5, act 4 deployed).
-
-[deploy.sbatch](../scripts/slurm/deploy.sbatch) runs `prepare` → one agent per node with `srun --overlap` → `drive` on the first node → `collect push` on every node → `merge` → post-run checkers; its exit code is non-zero if the drive or any checker failed. It requests modest resources (8 CPUs, 16 GB per node, `OMP_NUM_THREADS=2`) and **no `--exclusive`**, because the nodes are shared and an exclusive request would wait for an empty node. Raft fsyncs every entry, so deployed state lives on node-local disk, `/tmp/$USER/dfl/<jobid>`, and only `collect` copies it to the shared file system.
-
-**The thread fix of 18 Nov.** Deployed clients sized their torch thread pool from `os.cpu_count()`, which reports all 96 cores of a node even inside an 8-CPU allocation; four clients took about 19 threads each, training ran about 10× slower, and every round missed its deadline. [cpus.py](../dfl/common/cpus.py) now uses the process's CPU affinity (`os.sched_getaffinity`) and gives each client `usable_cpus // (n_clients + 1)` threads, and an explicit `OMP_NUM_THREADS` from the launcher always wins. E0 pins the same thread count for its emulation side and its deployed clients, because bit-identity needs the same floating-point reduction order on both sides.
+**Where the published numbers ran.** Emulation grids, FedLoRA and the Raft simulator on a 2-GPU server; every deployed experiment on a shared SLURM CPU cluster (1 to 5 nodes). The run directories (configs, metrics, checker reports; no weights) are archived in the Hugging Face dataset `siddarthg44/dfl-results`: extract them into `runs/` and the scripts in `analysis/` regenerate every figure.
 
 ### Common problems
 
 - **Job pending forever**: the nodes are busy or the request is too large; `squeue -u $USER -o "%i %T %r"` shows the reason.
 - **Rounds keep missing deadlines on the cluster**: check thread oversubscription first (above), then that state is node-local.
-- **A grid entry never runs**: a stale claim. `--claim` expires after 12 h or when the pid is dead on the same host; an E10 lane claim must be removed by hand.
-- **CUDA out of memory on the shared GPU**: the lanes retry; for grids lower `emulation.chunk`.
+- **A grid entry never runs**: a stale claim. `--claim` expires after 12 h or when the pid is dead on the same host; delete the file under `runs/_claims/` to free it sooner.
+- **CUDA out of memory**: lower `emulation.chunk`; rerunning the grid retries only the failed entries.
 - **Different hashes across machines**: bit-identity holds only for the same device and thread count; the batched trainer is allclose, not bit-identical.
-- **Array tasks writing to one folder**: E7 output folders now include `n` and the pid (`<stamp>-n<n>-<pid>_e7_secagg_bench`), because tasks that start in the same second collided.
